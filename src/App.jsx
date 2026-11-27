@@ -6,12 +6,18 @@ import {
   Search, Plus, Users, GitBranch, CalendarDays, MapPin, Settings2,
   Sun, Moon, Globe2, ChevronDown, ChevronRight, Heart, Upload,
   ShieldCheck, Download, Image, Menu, X, Filter, UserRound, Clock3, ZoomIn, ZoomOut, LocateFixed,
-  LogIn, LogOut, Link2, Trash2, Check, RefreshCw
+  LogIn, LogOut, Link2, Trash2, Check, RefreshCw, Pencil
 } from "lucide-react";
 import { auth, familyId, firebaseConfigured, googleProvider } from "./firebaseClient";
 import { suggestTamilName, romanizeTamil } from "./nameTransliteration";
-import { approveJoinRequest, deleteMemberAndRelationships, deleteRelationship, isDuplicatePerson, loadFamily, rejectJoinRequest, requestFamilyAccess, savePerson, saveRelationships, updateRelationship, watchFamily, watchJoinRequests } from "./familyRepository";
+import { applyDerivedFieldsToExistingPeople, approveJoinRequest, deleteMemberAndRelationships, deleteRelationship, isDuplicatePerson, loadFamily, loadPublicFamily, publishPublicFamily, rejectJoinRequest, requestFamilyAccess, savePerson, saveRelationships, updatePerson, updatePersonPhoto, updateRelationship, watchFamily, watchJoinRequests, watchPublicFamily } from "./familyRepository";
 import { getRelationshipLabel } from "./kinship";
+import { compressMemberPhoto } from "./memberPhotos";
+import FamilyCanvasView from "./FamilyCanvasView";
+import { getFamilyLineAssignments } from "./familyBranches";
+import ImportPanel from "./ImportPanel";
+import FormLinks from "./FormLinks";
+import FormImport from "./FormImport";
 
 const copy = {
   en: {
@@ -66,9 +72,41 @@ const copy = {
   }
 };
 
+function personName(person, lang="en") {
+  if (!person) return "";
+  if (lang === "ta" && person.tamil) return person.tamil;
+  return [person.name,person.secondName].filter(Boolean).join(" ");
+}
+
+function compareBirthYear(a, b) {
+  const year = person => {
+    if (person.birthYear == null || person.birthYear === "") return null;
+    const value = Number(person.birthYear);
+    return Number.isInteger(value) && value > 0 ? value : null;
+  };
+  const yearA = year(a), yearB = year(b);
+  if (yearA !== yearB) {
+    if (yearA == null) return 1;
+    if (yearB == null) return -1;
+    return yearA - yearB;
+  }
+  return (a.name || "").localeCompare(b.name || "") || String(a.id).localeCompare(String(b.id));
+}
+
+function downloadTextFile(filename, content, type) {
+  const url=URL.createObjectURL(new Blob([content],{type}));
+  const anchor=document.createElement("a");
+  anchor.href=url;anchor.download=filename;anchor.click();
+  window.setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+
+function csvCell(value) {
+  return `"${String(value??"").replaceAll('"','""')}"`;
+}
+
 function Avatar({person, size="md"}) {
   const initials = (person?.name || "?").split(" ").map(x=>x[0]).slice(0,2).join("").toUpperCase();
-  return <div className={`avatar ${size} ${person?.gender === "Female" ? "female" : ""}`}>{initials}</div>;
+  return <div className={`avatar ${size} ${person?.gender === "Female" ? "female" : ""}`}>{person?.photoData?<img src={person.photoData} alt={person.name?`${person.name} photo`:"Family member"}/>:initials}</div>;
 }
 
 function createsParentCycle(relationships, fromId, toId, ignoredId) {
@@ -91,13 +129,13 @@ function createsParentCycle(relationships, fromId, toId, ignoredId) {
   return false;
 }
 
-function PersonCard({person, selected, onClick, compact=false, lang="en", canDelete=false, onDelete, deleteLabel="Delete member"}) {
+function PersonCard({person, selected, onClick, compact=false, lang="en", canDelete=false, onDelete, deleteLabel="Delete member", publicView=false}) {
   return <div className={`person-card-wrap ${compact ? "compact" : ""}`}>
     <button type="button" className={`person-card ${selected ? "selected" : ""} ${compact ? "compact" : ""}`} onClick={onClick}>
       <Avatar person={person} />
       <span className="person-copy">
-        <strong>{lang==="ta" && person.tamil ? person.tamil : person.name}</strong>
-        <small>{(lang==="ta"?person.name:person.tamil)?`${lang==="ta"?person.name:person.tamil} · `:""}{person.birthYear || (lang==="ta"?"ஆண்டு தெரியவில்லை":"Year unknown")} · {person.status}</small>
+        <strong>{personName(person,lang)}</strong>
+        <small>{(lang==="ta"?personName(person,"en"):person.tamil)?`${lang==="ta"?personName(person,"en"):person.tamil} · `:""}{publicView ? (lang==="ta"?`தலைமுறை ${person.generation}`:`Generation ${person.generation}`) : `${person.birthYear || (lang==="ta"?"ஆண்டு தெரியவில்லை":"Year unknown")} · ${person.status}`}</small>
       </span>
       {person.status==="Deceased" && <span className="status-dot deceased-dot" title="Deceased"/>}
     </button>
@@ -107,11 +145,11 @@ function PersonCard({person, selected, onClick, compact=false, lang="en", canDel
 
 function GenerationView({people, selectedId, onSelect, lang, canDelete=false, onDelete, deleteLabel}) {
   const generations = [...new Set(people.map(person => person.generation))].sort((a,b)=>a-b);
-  const getNames = ids => (ids || []).map(id => people.find(person => person.id === id)).filter(Boolean).map(person => lang === "ta" && person.tamil ? person.tamil : person.name);
+  const getNames = ids => (ids || []).map(id => people.find(person => person.id === id)).filter(Boolean).map(person => personName(person,lang));
   return <div className="family-tree-view">
     {generations.map(generation => <section className="generation-lane" key={generation}>
       <div className="generation-title">{lang === "ta" ? `தலைமுறை ${generation}` : `Generation ${generation}`}</div>
-      <div className="generation-members">{people.filter(person => person.generation === generation).map(person => <div className="tree-person-wrap" key={person.id}>
+      <div className="generation-members">{people.filter(person => person.generation === generation).sort(compareBirthYear).map(person => <div className="tree-person-wrap" key={person.id}>
         <PersonCard person={person} selected={selectedId === person.id} onClick={() => onSelect(person.id)} lang={lang} canDelete={canDelete} onDelete={onDelete} deleteLabel={deleteLabel}/>
         <div className="tree-relation-note">{getNames(person.parentIds).length ? `← ${getNames(person.parentIds).join(" · ")}` : (getNames(person.spouseIds).length ? `♥ ${getNames(person.spouseIds).join(" · ")}` : person.branch)}</div>
       </div>)}</div>
@@ -119,16 +157,16 @@ function GenerationView({people, selectedId, onSelect, lang, canDelete=false, on
   </div>;
 }
 
-function HorizontalGenerationView({people, selectedId, onSelect, lang, canDelete=false, onDelete, deleteLabel}) {
+function HorizontalGenerationView({people, selectedId, onSelect, lang, canDelete=false, onDelete, deleteLabel, publicView=false}) {
   const generations=[...new Set(people.map(person=>person.generation))].sort((a,b)=>a-b);
-  const nameFor=id=>{const person=people.find(item=>item.id===id);return person?(lang==="ta"&&person.tamil?person.tamil:person.name):""};
+  const nameFor=id=>personName(people.find(item=>item.id===id),lang);
   return <div className="horizontal-family-tree">
     {generations.map((generation,index)=><React.Fragment key={generation}>
       {index>0&&<div className="horizontal-generation-arrow" aria-hidden="true"><ChevronRight size={20}/></div>}
       <section className="horizontal-generation-column">
         <header className="horizontal-generation-heading"><span>{lang==="ta"?`தலைமுறை ${generation}`:`Generation ${generation}`}</span><small>{people.filter(person=>person.generation===generation).length}</small></header>
-        <div className="horizontal-generation-people">{people.filter(person=>person.generation===generation).map(person=><article className="horizontal-person" key={person.id}>
-          <PersonCard person={person} selected={selectedId===person.id} onClick={()=>onSelect(person.id)} lang={lang} canDelete={canDelete} onDelete={onDelete} deleteLabel={deleteLabel}/>
+        <div className="horizontal-generation-people">{people.filter(person=>person.generation===generation).sort(compareBirthYear).map(person=><article className="horizontal-person" key={person.id}>
+          <PersonCard person={person} selected={selectedId===person.id} onClick={()=>onSelect(person.id)} lang={lang} canDelete={canDelete} onDelete={onDelete} deleteLabel={deleteLabel} publicView={publicView}/>
           {(person.parentIds||[]).some(id=>nameFor(id))&&<small className="horizontal-connection-note"><GitBranch size={11}/><span>{lang==="ta"?"பெற்றோர்":"Parent"}: {(person.parentIds||[]).map(nameFor).filter(Boolean).join(", ")}</span></small>}
           {(person.spouseIds||[]).some(id=>nameFor(id))&&<small className="horizontal-connection-note spouse-note"><Heart size={11}/><span>{lang==="ta"?"துணைவர்":"Spouse"}: {(person.spouseIds||[]).map(nameFor).filter(Boolean).join(", ")}</span></small>}
         </article>)}</div>
@@ -137,15 +175,15 @@ function HorizontalGenerationView({people, selectedId, onSelect, lang, canDelete
   </div>;
 }
 
-function MobileGenerationView({people, selectedId, onSelect, lang, canDelete=false, onDelete, deleteLabel}) {
+function MobileGenerationView({people, selectedId, onSelect, lang, canDelete=false, onDelete, deleteLabel, publicView=false}) {
   const generations=[...new Set(people.map(person=>person.generation))].sort((a,b)=>a-b);
-  const nameFor=id=>{const person=people.find(item=>item.id===id);return person?(lang==="ta"&&person.tamil?person.tamil:person.name):""};
+  const nameFor=id=>personName(people.find(item=>item.id===id),lang);
   return <div className="mobile-family-tree">{generations.map(generation=>{
-    const members=people.filter(person=>person.generation===generation);
+    const members=people.filter(person=>person.generation===generation).sort(compareBirthYear);
     return <section className="mobile-family-generation" key={generation}>
       <header><strong>{lang==="ta"?`தலைமுறை ${generation}`:`Generation ${generation}`}</strong><small>{members.length} {lang==="ta"?"உறுப்பினர்கள்":"members"}</small></header>
       <div className="mobile-family-members">{members.map(person=><article className="mobile-family-person" key={person.id}>
-        <PersonCard person={person} selected={selectedId===person.id} onClick={()=>onSelect(person.id)} lang={lang} canDelete={canDelete} onDelete={onDelete} deleteLabel={deleteLabel}/>
+        <PersonCard person={person} selected={selectedId===person.id} onClick={()=>onSelect(person.id)} lang={lang} canDelete={canDelete} onDelete={onDelete} deleteLabel={deleteLabel} publicView={publicView}/>
         {(person.parentIds||[]).some(id=>nameFor(id))&&<small className="mobile-family-note"><GitBranch size={12}/><span>{lang==="ta"?"பெற்றோர்":"Parent"}: {(person.parentIds||[]).map(nameFor).filter(Boolean).join(", ")}</span></small>}
         {(person.spouseIds||[]).some(id=>nameFor(id))&&<small className="mobile-family-note spouse-note"><Heart size={12}/><span>{lang==="ta"?"துணைவர்":"Spouse"}: {(person.spouseIds||[]).map(nameFor).filter(Boolean).join(", ")}</span></small>}
       </article>)}</div>
@@ -154,7 +192,7 @@ function MobileGenerationView({people, selectedId, onSelect, lang, canDelete=fal
 }
 
 function FocusView({person, parents, spouses, children, onSelect, lang, labels}) {
-  const displayName = value => lang === "ta" && value.tamil ? value.tamil : value.name;
+  const displayName = value => personName(value,lang);
   const node = (relative, kind) => <button type="button" className={`focus-node ${kind}`} key={relative.id} onClick={()=>onSelect(relative.id)} title={displayName(relative)}>
     <Avatar person={relative} size="sm"/><span><strong>{displayName(relative)}</strong><small>{lang === "ta" ? relative.name : relative.tamil || relative.birthYear || ""}</small></span>
   </button>;
@@ -219,7 +257,7 @@ function FamilyGraph({people, selectedId, onSelect, lang, theme, query}) {
 
   React.useEffect(() => {
     if (!graphRef.current) return;
-    const match = graphData.nodes.find(node => node.person.name.toLowerCase().includes(query.trim().toLowerCase()) || (node.person.tamil || "").toLowerCase().includes(query.trim().toLowerCase()));
+    const match = graphData.nodes.find(node => [node.person.name,node.person.secondName,node.person.tamil].some(value=>(value||"").toLowerCase().includes(query.trim().toLowerCase())));
     if (match && query.trim()) {
       onSelect(match.id);
       graphRef.current.centerAt(match.x || 0, match.y || 0, 500);
@@ -253,7 +291,7 @@ function FamilyGraph({people, selectedId, onSelect, lang, theme, query}) {
       onNodeHover={node => setHoveredId(node?.id || null)}
       nodeCanvasObject={(node, ctx, scale) => {
         const p = node.person;
-        const label = lang === "ta" && p.tamil ? p.tamil : p.name;
+        const label = personName(p,lang);
         const active = node.id === selectedId;
         const nearby = neighborIds.has(node.id);
         const dim = focusId && !nearby;
@@ -271,7 +309,7 @@ function FamilyGraph({people, selectedId, onSelect, lang, theme, query}) {
         const box = {left:node.x-labelWidth/2-7,right:node.x+labelWidth/2+7,top:node.y+radius+1,bottom:node.y+radius+fontSize+13};
         const collision = graphData.nodes.some(other => {
           if (other === node || other.x == null || other.y == null) return false;
-          const otherName = lang === "ta" && other.person.tamil ? other.person.tamil : other.person.name;
+          const otherName = personName(other.person,lang);
           ctx.font = `500 ${fontSize}px 'DM Sans', sans-serif`;
           const width = ctx.measureText(otherName).width;
           const otherBox = {left:other.x-width/2-7,right:other.x+width/2+7,top:other.y+8,bottom:other.y+fontSize+21};
@@ -308,15 +346,21 @@ function App() {
   const [membership, setMembership] = useState(null);
   const [membershipRequest, setMembershipRequest] = useState(null);
   const [membershipLoading, setMembershipLoading] = useState(false);
+  const [isPublicViewer, setIsPublicViewer] = useState(true);
+  const [publishingPublic, setPublishingPublic] = useState(false);
   const [requestingAccess, setRequestingAccess] = useState(false);
   const [checkingAccess, setCheckingAccess] = useState(false);
   const [pendingRequests, setPendingRequests] = useState([]);
   const [reviewingRequestId, setReviewingRequestId] = useState("");
   const [appError, setAppError] = useState("");
+  const [appNotice, setAppNotice] = useState("");
   const [activePage, setActivePage] = useState("tree");
   const [view, setView] = useState("tree");
   const [selectedId, setSelectedId] = useState("");
   const [query, setQuery] = useState("");
+  const [searchLocation, setSearchLocation] = useState("");
+  const [searchBirthFrom, setSearchBirthFrom] = useState("");
+  const [searchBirthTo, setSearchBirthTo] = useState("");
   const [gender, setGender] = useState("All");
   const [status, setStatus] = useState("All");
   const [generation, setGeneration] = useState("All");
@@ -324,6 +368,8 @@ function App() {
   const [theme, setTheme] = useState("light");
   const [lang, setLang] = useState("en");
   const [showAdd, setShowAdd] = useState(false);
+  const [showEditPerson, setShowEditPerson] = useState(false);
+  const [editPerson, setEditPerson] = useState(null);
   const [showLink, setShowLink] = useState(false);
   const [editingRelationship, setEditingRelationship] = useState(null);
   const [pendingDeleteRelationship, setPendingDeleteRelationship] = useState(null);
@@ -341,43 +387,72 @@ function App() {
   const [duplicateConfirmed, setDuplicateConfirmed] = useState(false);
   const transliterationRequest = useRef(0);
   const [mobileMenu, setMobileMenu] = useState(false);
-  const [newPerson, setNewPerson] = useState({name:"", tamil:"", gender:"Female", birthYear:"", place:"", status:"Living", generation:"4", branch:"New branch"});
+  const [newPerson, setNewPerson] = useState({name:"", secondName:"", tamil:"", photoData:"", gender:"Female", birthYear:"", place:"", status:"Living", generation:1, branch:"Family"});
   const t = copy[lang];
   const selected = people.find(p=>p.id===selectedId);
   const normalizedFullName = newPerson.name.normalize("NFKC").toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim().replace(/\s+/g, " ");
   const hasDuplicatePerson = Boolean(normalizedFullName && people.some(person => isDuplicatePerson(person, newPerson)));
-  const hasSimilarName = Boolean(normalizedFullName && people.some(person => person.name.normalize("NFKC").toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim().replace(/\s+/g, " ") === normalizedFullName));
+  const normalizedSecondName = newPerson.secondName.normalize("NFKC").toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu," ").trim().replace(/\s+/g," ");
+  const hasSimilarName = Boolean(normalizedFullName && people.some(person => {
+    const otherFirst=person.name.normalize("NFKC").toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu," ").trim().replace(/\s+/g," ");
+    const otherSecond=(person.secondName||"").normalize("NFKC").toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu," ").trim().replace(/\s+/g," ");
+    return otherFirst===normalizedFullName&&(!normalizedSecondName||!otherSecond||otherSecond===normalizedSecondName);
+  }));
   const isAdmin = membership?.status === "approved" && ["owner", "admin"].includes(membership.role);
   const canEditPeople = membership?.status === "approved" && ["owner", "admin", "contributor"].includes(membership.role);
+  const canAddRelationships = membership?.status === "approved" && ["owner","admin","contributor","member"].includes(membership.role);
 
   useEffect(() => {
-    if (!authUser || !firebaseConfigured) { setMembershipLoading(false); return; }
+    if (!firebaseConfigured || authLoading) return undefined;
     let active = true;
     let stopWatching = null;
     setMembershipLoading(true);
     setAppError("");
-    loadFamily(familyId, authUser.uid)
-      .then(result => {
-        if (!active) return;
-        setMembership(result.member);
-        setMembershipRequest(result.request);
-        setPeople(result.people);
-        setRelationships(result.relationships);
-        if (result.people.length) setSelectedId(current => result.people.some(person => person.id === current) ? current : result.people[0].id);
-        setView(result.member?.status === "approved" && ["owner", "admin"].includes(result.member.role) ? "graph" : "tree");
-        if (result.member?.status === "approved") {
-          stopWatching = watchFamily(familyId, records => {
-            if (!active) return;
-            setPeople(records.people);
-            setRelationships(records.relationships);
-            setSelectedId(current => records.people.some(person => person.id === current) ? current : (records.people[0]?.id || ""));
-          }, error => { if (active) setAppError(error.message || t.connectionError); });
-        }
-      })
-      .catch(error => { if (active) setAppError(error.message || t.connectionError); })
-      .finally(() => { if (active) setMembershipLoading(false); });
+    const acceptRecords = records => {
+      if (!active) return;
+      setPeople(records.people);
+      setRelationships(records.relationships);
+      setSelectedId(current => records.people.some(person => person.id === current) ? current : "");
+    };
+    const acceptPrivateRecords = records => {
+      acceptRecords(records);
+      publishPublicFamily(familyId, records.people, records.relationships).catch(error => {
+        if (active) setAppError(error.message || "Could not refresh the public family view.");
+      });
+    };
+    const loadPublic = async () => {
+      const records = await loadPublicFamily(familyId);
+      if (!active) return;
+      setIsPublicViewer(true);
+      acceptRecords(records);
+      stopWatching = watchPublicFamily(familyId, acceptRecords, error => { if (active) setAppError(error.message || t.connectionError); });
+    };
+    const onLoadError = error => { if (active) setAppError(error.message || t.connectionError); };
+    const finishLoading = () => { if (active) setMembershipLoading(false); };
+
+    if (!authUser) {
+      setMembership(null);
+      setMembershipRequest(null);
+      setSelectedId("");
+      loadPublic().catch(onLoadError).finally(finishLoading);
+      return () => { active = false; stopWatching?.(); };
+    }
+
+    loadFamily(familyId, authUser.uid).then(async result => {
+      if (!active) return;
+      setMembership(result.member);
+      setMembershipRequest(result.request);
+      if (result.member?.status === "approved") {
+        setIsPublicViewer(false);
+        acceptPrivateRecords(result);
+        stopWatching = watchFamily(familyId, acceptPrivateRecords, error => { if (active) setAppError(error.message || t.connectionError); });
+      } else {
+        setIsPublicViewer(true);
+        await loadPublic();
+      }
+    }).catch(onLoadError).finally(finishLoading);
     return () => { active = false; stopWatching?.(); };
-  }, [authUser, membership?.status]);
+  }, [authUser, membership?.status, authLoading]);
 
   useEffect(() => {
     if (!isAdmin || activePage !== "approvals") { setPendingRequests([]); return undefined; }
@@ -421,11 +496,22 @@ function App() {
     if (!auth) { setAuthLoading(false); return; }
     return onAuthStateChanged(auth, user => {
       setAuthUser(user);
-      setMembershipLoading(Boolean(user));
+      setMembershipLoading(true);
+      setIsPublicViewer(true);
       setMembership(null);
       setMembershipRequest(null);
       setPeople([]);
       setRelationships([]);
+      setSelectedId("");
+      setActivePage("tree");
+      setQuery("");
+      setSearchLocation("");
+      setSearchBirthFrom("");
+      setSearchBirthTo("");
+      setGender("All");
+      setStatus("All");
+      setGeneration("All");
+      setBranch("All");
       setAppError("");
       setAuthLoading(false);
     });
@@ -441,33 +527,58 @@ function App() {
     if (auth) await signOut(auth);
   }
 
+  const familyLines = useMemo(() => getFamilyLineAssignments(people), [people]);
+  const lineFor = person => familyLines.get(person.id)?.branch || person.branch || "Family";
+  const branches = useMemo(() => [...new Set(people.map(lineFor))].sort((a,b)=>a.localeCompare(b)), [people, familyLines]);
   const filtered = useMemo(() => people.filter(p => {
     const q = query.trim().toLowerCase();
-    const matchesQuery = !q || [p.name,p.tamil,p.place,p.branch].some(v=>(v||"").toLowerCase().includes(q));
-    return matchesQuery &&
+    const matchesQuery = !q || [p.name,p.secondName,p.tamil,p.place,lineFor(p)].some(v=>(v||"").toLowerCase().includes(q));
+    const matchesLocation = activePage !== "search" || !searchLocation.trim() || (p.place || "").toLocaleLowerCase().includes(searchLocation.trim().toLocaleLowerCase());
+    const birthYear = Number(p.birthYear);
+    const hasBirthRange = Boolean(searchBirthFrom || searchBirthTo);
+    const hasBirthYear = p.birthYear != null && p.birthYear !== "" && Number.isFinite(birthYear);
+    const matchesBirthRange = activePage !== "search" || !hasBirthRange || (hasBirthYear && (!searchBirthFrom || birthYear >= Number(searchBirthFrom)) && (!searchBirthTo || birthYear <= Number(searchBirthTo)));
+    return matchesQuery && matchesLocation && matchesBirthRange &&
       (gender==="All" || p.gender===gender) &&
       (status==="All" || p.status===status) &&
       (generation==="All" || String(p.generation)===generation) &&
-      (branch==="All" || p.branch===branch);
-  }), [people, query, gender, status, generation, branch]);
+      (branch==="All" || lineFor(p)===branch);
+  }), [people, query, gender, status, generation, branch, familyLines, activePage, searchLocation, searchBirthFrom, searchBirthTo]);
+  const matchingIds = useMemo(() => new Set(filtered.map(person => person.id)), [filtered]);
   useEffect(() => {
-    if (query.trim() && filtered.length) setSelectedId(filtered[0].id);
-  }, [query, filtered]);
+    if (activePage === "search" && query.trim() && filtered.length) setSelectedId(filtered[0].id);
+  }, [query, filtered, activePage]);
   const graphPeople = useMemo(() => people.filter(p =>
     (gender === "All" || p.gender === gender) &&
     (status === "All" || p.status === status) &&
     (generation === "All" || String(p.generation) === generation) &&
-    (branch === "All" || p.branch === branch)
-  ), [people, gender, status, generation, branch]);
+    (branch === "All" || lineFor(p) === branch)
+  ), [people, gender, status, generation, branch, familyLines]);
+  const publicTreePeople = useMemo(() => people.filter(person => {
+    const q = query.trim().toLocaleLowerCase();
+    const matchesText = !q || [person.name, person.secondName, person.tamil].some(value => (value || "").toLocaleLowerCase().includes(q));
+    return matchesText && (generation === "All" || String(person.generation) === generation);
+  }), [people, generation, query]);
+  const mapLocations = useMemo(() => {
+    const groups = new Map();
+    filtered.forEach(person => {
+      const place = (person.place || "").trim();
+      if (!place) return;
+      const key = place.normalize("NFKC").toLocaleLowerCase();
+      const group = groups.get(key) || { place, people: [] };
+      group.people.push(person);
+      groups.set(key, group);
+    });
+    return [...groups.values()].sort((a, b) => b.people.length - a.people.length || a.place.localeCompare(b.place));
+  }, [filtered]);
 
-  const branches = [...new Set(people.map(p=>p.branch))];
-  const generations = [...new Set(people.map(p=>String(p.generation)))].sort();
+  const generations = [...new Set(people.map(p=>Number(p.generation)||1))].sort((a,b)=>a-b);
   const getPeople = ids => (ids||[]).map(id=>people.find(p=>p.id===id)).filter(Boolean);
   const inferredRelations = selected ? people.filter(person => person.id !== selected.id &&
     !(selected.parentIds || []).includes(person.id) && !(selected.children || []).includes(person.id) && !(selected.spouseIds || []).includes(person.id))
     .map(person => ({person,label:getRelationshipLabel(person,selected,relationships,people,lang)})).filter(item=>item.label) : [];
   const connectionRow = (person, relationship) => <div className="profile-relation-row" key={relationship?.id || person.id}>
-    <PersonCard person={person} compact onClick={()=>setSelectedId(person.id)} lang={lang}/>
+    <PersonCard person={person} compact onClick={()=>setSelectedId(person.id)} lang={lang} publicView={isPublicViewer}/>
     {isAdmin && relationship && <><button type="button" className="icon-btn edit-connection-btn" title={t.editLink} aria-label={t.editLink} onClick={()=>openRelationshipEditor(relationship, person.id)}><Settings2 size={14}/></button><button type="button" className="icon-btn delete-connection-btn" title={t.removeConnection} aria-label={t.removeConnection} onClick={()=>setPendingDeleteRelationship(relationship)}><Trash2 size={14}/></button></>}
   </div>;
 
@@ -479,11 +590,65 @@ function App() {
     try {
       const person = await savePerson(familyId, authUser, newPerson, {allowDuplicate:duplicateConfirmed});
       setPeople(prev => [...prev, person]); setSelectedId(person.id); setShowAdd(false);
-      setNewPerson({name:"", tamil:"", gender:"Female", birthYear:"", place:"", status:"Living", generation:"4", branch:"New branch"});
+      setNewPerson({name:"", secondName:"", tamil:"", photoData:"", gender:"Female", birthYear:"", place:"", status:"Living", generation:1, branch:"Family"});
       setIsManuallyEdited({name:false,tamil:false}); setLastNameField("name");
       setDuplicateConfirmed(false);
     } catch (error) { setAppError(error.message === "DUPLICATE_PERSON" ? t.duplicatePerson : error.message || t.connectionError); }
     finally { setSaving(false); }
+  }
+
+  function openMemberEditor() {
+    if(!selected||!canEditPeople)return;
+    setEditPerson({name:selected.name,secondName:selected.secondName||"",tamil:selected.tamil||"",gender:selected.gender,birthYear:selected.birthYear||"",status:selected.status,branch:selected.branch||"Family",place:selected.place||""});
+    setAppError("");setShowEditPerson(true);
+  }
+
+  async function saveEditedPerson(event) {
+    event.preventDefault();
+    if(!selected||!editPerson||!canEditPeople)return;
+    if(people.some(person=>person.id!==selected.id&&isDuplicatePerson(person,editPerson))){setAppError(lang==="ta"?"இந்தப் பெயரில் மற்றொரு பதிவு உள்ளது. இரண்டாம் பெயர் அல்லது பிறந்த ஆண்டைச் சரிபார்க்கவும்.":"Another member has the same name details. Check the second name or birth year.");return;}
+    setSaving(true);setAppError("");setAppNotice("");
+    try {
+      await updatePerson(familyId,selected.id,editPerson);
+      setPeople(current=>current.map(person=>person.id===selected.id?{...person,...editPerson}:person));
+      setShowEditPerson(false);setEditPerson(null);
+      setAppNotice(lang==="ta"?"உறுப்பினர் விவரங்கள் புதுப்பிக்கப்பட்டன.":"Member details updated.");
+    } catch(error) {setAppError(error.message||"Could not update this family member.");}
+    finally {setSaving(false);}
+  }
+
+  function exportFamilyJson() {
+    const payload={schemaVersion:1,familyId,exportedAt:new Date().toISOString(),people,relationships};
+    downloadTextFile(`${familyId}-backup-${new Date().toISOString().slice(0,10)}.json`,JSON.stringify(payload,null,2),"application/json;charset=utf-8");
+    setAppNotice(lang==="ta"?"குடும்பத் தரவு JSON ஆக ஏற்றுமதி செய்யப்பட்டது.":"Complete family backup exported as JSON.");
+    setAppError("");
+  }
+
+  function exportFamilyCsv() {
+    const headers=["id","fullName","secondName","tamilName","gender","birthYear","lifeStatus","generation","branch","place","parents","spouses","children","photoAttached"];
+    const rows=people.map(person=>[
+      person.id,person.name,person.secondName,person.tamil,person.gender,person.birthYear,person.status,person.generation,person.branch,person.place,
+      (person.parentIds||[]).join("|"),(person.spouseIds||[]).join("|"),(person.children||[]).join("|"),Boolean(person.photoData),
+    ]);
+    const csv=[headers,...rows].map(row=>row.map(csvCell).join(",")).join("\r\n");
+    downloadTextFile(`${familyId}-people-${new Date().toISOString().slice(0,10)}.csv`,`\uFEFF${csv}`,"text/csv;charset=utf-8");
+    setAppNotice(lang==="ta"?"உறுப்பினர் பட்டியல் CSV ஆக ஏற்றுமதி செய்யப்பட்டது.":"Member list exported as CSV.");
+    setAppError("");
+  }
+
+  async function updateExistingFamilyRecords() {
+    if(!isAdmin)return;
+    const prompt=lang==="ta"
+      ? `இப்போது ${people.length} பதிவுகளை புதுப்பிக்கவா? தலைமுறை எண்கள் பெற்றோர் இணைப்புகளிலிருந்து கணக்கிடப்படும்; இரண்டாம் பெயர் காலியாக இருந்தால் இணைக்கப்பட்ட தந்தையின் பெயர் பயன்படுத்தப்படும்.`
+      : `Update ${people.length} existing records now? Generation numbers will be recalculated from parent links, and a linked father's name will fill a blank second name.`;
+    if(!window.confirm(prompt))return;
+    setSaving(true);setAppError("");setAppNotice("");
+    try {
+      await applyDerivedFieldsToExistingPeople(familyId,people);
+      setAppNotice(lang==="ta"?`${people.length} பதிவுகள் புதுப்பிக்கப்பட்டன.`:`Updated ${people.length} existing family records.`);
+    } catch(error) {
+      setAppError(error.message||"Could not update existing family records.");
+    } finally {setSaving(false);}
   }
 
   function updateName(field, value) {
@@ -492,6 +657,27 @@ function App() {
     setIsManuallyEdited(current => ({...current, [field]:true}));
     setDuplicateConfirmed(false);
     setSuggestionMessage("");
+  }
+
+  async function handleNewMemberPhoto(event) {
+    const input=event.currentTarget,file=input.files?.[0];
+    if(!file)return;
+    setAppError("");setSaving(true);
+    try { const photoData=await compressMemberPhoto(file);setNewPerson(current=>({...current,photoData})); }
+    catch(error){setAppError(error.message||"Could not prepare this photo.");}
+    finally {setSaving(false);input.value="";}
+  }
+
+  async function handleSelectedMemberPhoto(event) {
+    const input=event.currentTarget,file=input.files?.[0];
+    if(!file||!selected||!canEditPeople)return;
+    setAppError("");setSaving(true);
+    try {
+      const photoData=await compressMemberPhoto(file);
+      await updatePersonPhoto(familyId,selected.id,photoData);
+      setPeople(current=>current.map(person=>person.id===selected.id?{...person,photoData}:person));
+    } catch(error){setAppError(error.code==="permission-denied"?(lang==="ta"?"புகைப்படத்தை மாற்ற உங்களுக்கு அனுமதி இல்லை.":"You do not have permission to update this photo."):(error.message||"Could not save this photo."));}
+    finally {setSaving(false);input.value="";}
   }
 
   async function suggestOtherName() {
@@ -525,7 +711,7 @@ function App() {
 
   async function addRelationship(e) {
     e.preventDefault();
-    if (!isAdmin || !authUser || !selected || !linkTargetId) return;
+    if (!canAddRelationships || !authUser || !selected || !linkTargetId) return;
     setSaving(true); setAppError("");
     try {
       let edges = [];
@@ -660,9 +846,19 @@ function App() {
       const result = await loadFamily(familyId, authUser.uid);
       setMembership(result.member);
       setMembershipRequest(result.request);
-      setPeople(result.people);
-      setRelationships(result.relationships);
-      if (result.people.length) setSelectedId(current => result.people.some(person => person.id === current) ? current : result.people[0].id);
+      if (result.member?.status === "approved") {
+        setIsPublicViewer(false);
+        setPeople(result.people);
+        setRelationships(result.relationships);
+        setSelectedId(current => result.people.some(person => person.id === current) ? current : "");
+        await publishPublicFamily(familyId, result.people, result.relationships);
+      } else {
+        setIsPublicViewer(true);
+        const publicRecords = await loadPublicFamily(familyId);
+        setPeople(publicRecords.people);
+        setRelationships(publicRecords.relationships);
+        setSelectedId(current => publicRecords.people.some(person => person.id === current) ? current : "");
+      }
     } catch (error) {
       setAppError(error.message || t.connectionError);
     } finally {
@@ -686,22 +882,25 @@ function App() {
 
   const navItems = [
     ["overview",t.overview,Users],["tree",t.tree,GitBranch],["timeline",t.timeline,CalendarDays],
-    ["people",t.people,UserRound],["geography",t.geography,MapPin],["albums",t.albums,Image],
+    ["people",t.people,UserRound],["search",lang==="ta"?"தேடல்":"Search",Search],["geography",t.geography,MapPin],["albums",t.albums,Image],["settings",t.settings,Settings2],
     ["approvals",t.approvals,ShieldCheck]
-  ];
+  ].filter(([id]) => !isPublicViewer || ["overview", "tree", "timeline", "people", "search"].includes(id));
+  const horizontalReturnButtons = isPublicViewer
+    ? <span className="public-mode-label">{lang==="ta"?"பார்வை மட்டும்":"View only"}</span>
+    : view === "horizontal"
+    ? <div className="view-switch"><button onClick={()=>setView("tree")}>{t.treeView}</button>{isAdmin&&<button onClick={()=>setView("graph")}>{t.graphView}</button>}</div>
+    : <div className="view-switch"><button className="chosen" onClick={()=>setView("horizontal")}>{t.horizontalView}</button></div>;
 
   if (!firebaseConfigured) return <div className="connection-screen"><div className="connection-card"><div className="brand-mark"><GitBranch size={22}/></div><h1>{t.setupTitle}</h1><p>{t.setupSub}</p><ol><li>Create a Firebase project and add a Web app.</li><li>Enable Google in Authentication and create a Firestore database.</li><li>Copy the Web app settings into a local <code>.env</code> file using <code>.env.example</code>.</li><li>Publish <code>firestore.rules</code> and set the family ID.</li></ol><p>{t.setupSteps}</p><small>No family data is stored until your Firebase project is connected.</small></div></div>;
   if (authLoading) return <div className="connection-screen"><div className="connection-card"><h1>{t.loading}</h1></div></div>;
-  if (!authUser) return <div className="connection-screen"><div className="connection-card"><div className="brand-mark"><GitBranch size={22}/></div><h1>{t.authTitle}</h1><p>{t.authSub}</p>{appError && <p className="connection-error">{appError}</p>}<button className="primary-btn" onClick={handleGoogleSignIn}><LogIn size={17}/>{t.signInGoogle}</button></div></div>;
   if (membershipLoading) return <div className="connection-screen"><div className="connection-card"><h1>{t.loading}</h1></div></div>;
-  if (!membership || membership.status !== "approved") return <div className="connection-screen"><div className="connection-card"><div className="brand-mark"><ShieldCheck size={22}/></div><h1>{t.noAccessTitle}</h1><p>{t.noAccessSub}</p><div className="bootstrap-details"><b>Signed in as</b><span>{authUser.email || "Google account"}</span><b>Account ID</b><code>{authUser.uid}</code><b>Family document ID</b><code>{familyId}</code></div>{membershipRequest?.status === "pending" && <p className="request-status" role="status">{t.requestSent}</p>}{membershipRequest?.status === "rejected" && <p className="request-status" role="status">{t.requestRejected}</p>}{membershipRequest?.status !== "pending" && <button className="primary-btn" onClick={submitAccessRequest} disabled={requestingAccess}><LogIn size={16}/>{requestingAccess?"Sending…":membershipRequest?.status === "rejected"?t.requestAgain:t.requestAccess}</button>}{(membershipRequest?.status === "pending" || membership?.status === "pending") && <button className="secondary-btn" onClick={checkFamilyAccess} disabled={checkingAccess}><RefreshCw size={15}/>{checkingAccess?t.checkingAccess:t.checkAccess}</button>}<details className="bootstrap-help"><summary>{t.firstOwnerSetup}</summary><small>For the first owner only, create Firestore document <code>families/{"{"}familyId{"}"}/members/{"{"}uid{"}"}</code> with role <code>owner</code> and status <code>approved</code>. Then sign out and back in.</small></details>{appError && <p className="connection-error">{appError}</p>}<button className="secondary-btn" onClick={handleSignOut}><LogOut size={15}/>{t.signOut}</button></div></div>;
 
   return <div className={`app ${theme}`}>
     <aside className={`sidebar ${mobileMenu?"open":""}`}>
       <div className="brand"><div className="brand-mark"><GitBranch size={21}/></div><div><b>ROOTS</b><small>OUR FAMILY HERITAGE</small></div><button className="mobile-close" onClick={()=>setMobileMenu(false)}><X size={18}/></button></div>
       <div className="workspace-label">WORKSPACE</div>
       <div className="nav-list">{navItems.map(([id,label,Icon])=><button key={id} className={`nav-item ${activePage===id?"active":""}`} onClick={()=>{setActivePage(id);setMobileMenu(false)}}><Icon size={18}/><span>{label}</span></button>)}</div>
-      <div className="sidebar-bottom"><div className="privacy-note"><ShieldCheck size={17}/><div><b>Private family space</b><small>Approved members only</small></div></div><div className="user-row"><div className="user-avatar">{(authUser.displayName || authUser.email || "R").slice(0,1).toUpperCase()}</div><div><b>{authUser.displayName || authUser.email}</b><small>{membership.role} · Google</small></div><button className="icon-btn" title={t.signOut} onClick={handleSignOut}><LogOut size={15}/></button></div></div>
+      <div className="sidebar-bottom"><div className="privacy-note"><ShieldCheck size={17}/><div><b>{isPublicViewer?"Public family view":"Private family space"}</b><small>{isPublicViewer?"Names and links · View only":"Approved members only"}</small></div></div>{authUser?<div className="user-row"><div className="user-avatar">{(authUser.displayName || authUser.email || "R").slice(0,1).toUpperCase()}</div><div><b>{authUser.displayName || authUser.email}</b><small>{membership?.status==="approved"?membership.role:"Contribution request"} · Google</small></div><button className="icon-btn" title={t.signOut} onClick={handleSignOut}><LogOut size={15}/></button></div>:<div className="user-row"><div className="user-avatar"><UserRound size={15}/></div><div><b>{lang==="ta"?"பொது பார்வையாளர்":"Public visitor"}</b><small>{lang==="ta"?"காண மட்டும்":"View only"}</small></div></div>}</div>
     </aside>
 
     <main className="main">
@@ -709,15 +908,17 @@ function App() {
         <button className="icon-btn mobile-menu-btn" onClick={()=>setMobileMenu(true)}><Menu size={20}/></button>
         <div className="breadcrumbs">ROOTS <ChevronRight size={14}/> <span>{navItems.find(n=>n[0]===activePage)?.[1]}</span></div>
         <div className="top-actions">
-          <span className="demo-pill"><i/> {t.demo}</span>
+          <span className="demo-pill"><i/> {isPublicViewer?(lang==="ta"?"பொது பார்வை":"PUBLIC VIEW"):t.demo}</span>
           <button className="icon-btn" title={theme==="light"?t.dark:t.light} onClick={()=>setTheme(theme==="light"?"dark":"light")}>{theme==="light"?<Moon size={18}/>:<Sun size={18}/>}</button>
           <button className="language-btn" onClick={()=>setLang(lang==="en"?"ta":"en")}><Globe2 size={16}/>{lang==="en"?"தமிழ்":"English"}</button>
-          <button className="icon-btn" title="Settings"><Settings2 size={18}/></button>
+          {!isPublicViewer&&<button className="icon-btn" title={t.settings} aria-label={t.settings} onClick={()=>setActivePage("settings")}><Settings2 size={18}/></button>}
         </div>
       </header>
 
       <div className="content">
         {appError && <div className="app-error" role="alert">{appError}</div>}
+        {appNotice && <div className="app-notice" role="status">{appNotice}<button type="button" onClick={()=>setAppNotice("")} aria-label="Dismiss">×</button></div>}
+        {isPublicViewer&&<div className="public-view-banner"><div><strong>{lang==="ta"?"பொது குடும்பப் பார்வை · பார்வை மட்டும்":"Public family view · view only"}</strong><span>{lang==="ta"?"பெயர்கள், தமிழ் பெயர்கள் மற்றும் உறவுகள் மட்டுமே பகிரப்படுகின்றன.":"Only names, Tamil names and family links are public. Photos, birth years and locations stay private."}</span></div>{authUser?(membershipRequest?.status==="pending"?<span className="public-request-pending">{t.requestSent}</span>:<button type="button" className="secondary-btn" onClick={submitAccessRequest} disabled={requestingAccess}>{requestingAccess?"Sending…":membershipRequest?.status==="rejected"?t.requestAgain:(lang==="ta"?"பங்களிக்க அனுமதி கோரு":"Request to contribute")}</button>):<button type="button" className="secondary-btn" onClick={handleGoogleSignIn}>{lang==="ta"?"பங்களிக்க உள்நுழை":"Sign in to request contribution access"}</button>}</div>}
         <section className="welcome-row">
           <div><div className="eyebrow">YOUR FAMILY, CONNECTED</div><h1>{activePage==="tree"?t.treeTitle:navItems.find(n=>n[0]===activePage)?.[1]}</h1><p>{activePage==="tree"?t.treeSub:"Discover, preserve and grow your family's shared history."}</p></div>
           {canEditPeople && <button className="primary-btn" onClick={()=>setShowAdd(true)}><Plus size={17}/>{t.add}</button>}
@@ -732,64 +933,86 @@ function App() {
 
         {activePage==="tree" && <section className="tree-layout">
           <div className="tree-main panel">
-            <div className="panel-heading"><div><h2>{t.tree}</h2><p>{view === "graph" ? t.exploreNetwork : view === "horizontal" ? t.horizontalSub : t.browseGenerations}</p></div><div className="tree-heading-actions"><div className="view-switch"><button className={view === "tree" ? "chosen" : ""} onClick={()=>setView("tree")}>{t.treeView}</button><button className={view === "horizontal" ? "chosen" : ""} onClick={()=>setView("horizontal")}>{t.horizontalView}</button>{isAdmin&&<button className={view === "graph" ? "chosen" : ""} onClick={()=>setView("graph")}>{t.graphView}</button>}</div><span className="graph-count">{filtered.length} results</span></div></div>
+            <div className="panel-heading"><div><h2>{t.tree}</h2><p>{view === "graph" ? t.exploreNetwork : view === "horizontal" ? t.horizontalSub : t.browseGenerations}</p></div><div className="tree-heading-actions">{horizontalReturnButtons}<span className="graph-count">{filtered.length} results</span></div></div>
             <div className="filter-bar">
-              <div className="search-box"><Search size={17}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder={t.search}/>{query&&<button onClick={()=>setQuery("")}>×</button>}</div>
-              <select value={gender} onChange={e=>setGender(e.target.value)}><option value="All">{t.gender}: All</option><option>Male</option><option>Female</option><option>Other</option></select>
+              {(view==="horizontal"||view==="tree")&&<div className={`search-box ${view==="tree"&&!isPublicViewer?"mobile-tree-search":""}`}><Search size={17}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder={t.search}/>{query&&<button onClick={()=>setQuery("")}>×</button>}</div>}
+              {!isPublicViewer&&<select value={gender} onChange={e=>setGender(e.target.value)}><option value="All">{t.gender}: All</option><option>Male</option><option>Female</option><option>Other</option></select>}
               <select value={generation} onChange={e=>setGeneration(e.target.value)}><option value="All">{t.generation}: All</option>{generations.map(g=><option key={g} value={g}>{g}</option>)}</select>
-              <select value={branch} onChange={e=>setBranch(e.target.value)}><option value="All">{t.branch}: All</option>{branches.map(b=><option key={b}>{b}</option>)}</select>
-              <select value={status} onChange={e=>setStatus(e.target.value)}><option value="All">{t.status}: All</option><option value="Living">{t.living}</option><option value="Deceased">{t.deceased}</option></select>
+              {!isPublicViewer&&<select value={branch} onChange={e=>setBranch(e.target.value)}><option value="All">{t.branch}: All</option>{branches.map(b=><option key={b}>{b}</option>)}</select>}
+              {view==="horizontal"&&!isPublicViewer&&<select value={status} onChange={e=>setStatus(e.target.value)}><option value="All">{t.status}: All</option><option value="Living">{t.living}</option><option value="Deceased">{t.deceased}</option></select>}
             </div>
-            {view === "graph" && isAdmin ? <div className="tree-canvas graph-canvas">{graphPeople.length ? <FamilyGraph people={graphPeople} selectedId={selectedId} onSelect={setSelectedId} lang={lang} theme={theme} query={query}/> : <p className="graph-empty">{canEditPeople ? "Add a family member to start your graph." : t.empty}</p>}</div> : view === "horizontal" ? <div className="tree-canvas horizontal-tree-canvas">{graphPeople.length ? <><div className="horizontal-desktop-layout"><HorizontalGenerationView people={graphPeople} selectedId={selectedId} onSelect={setSelectedId} lang={lang} canDelete={isAdmin} onDelete={person=>{setAppError("");setPendingDeletePerson(person)}} deleteLabel={lang==="ta"?"உறுப்பினரை நீக்கு":"Delete member"}/></div><div className="horizontal-mobile-layout"><MobileGenerationView people={graphPeople} selectedId={selectedId} onSelect={setSelectedId} lang={lang} canDelete={isAdmin} onDelete={person=>{setAppError("");setPendingDeletePerson(person)}} deleteLabel={lang==="ta"?"உறுப்பினரை நீக்கு":"Delete member"}/></div></> : <p className="graph-empty">{canEditPeople ? "Add a family member to start your family tree." : t.empty}</p>}</div> : <div className="tree-canvas conventional-canvas">{graphPeople.length ? <GenerationView people={graphPeople} selectedId={selectedId} onSelect={setSelectedId} lang={lang} canDelete={isAdmin} onDelete={person=>{setAppError("");setPendingDeletePerson(person)}} deleteLabel={lang==="ta"?"உறுப்பினரை நீக்கு":"Delete member"}/> : <p className="graph-empty">{canEditPeople ? "Add a family member to start your family tree." : t.empty}</p>}</div>}
-            <div className="tree-footer"><span><i className="legend-dot male-dot"/> Male <i className="legend-dot female-dot"/> Female <i className="legend-dot deceased-dot"/> Deceased</span><span>{filtered.length} matching members</span></div>
+            {view === "horizontal" || isPublicViewer ? <div className="tree-canvas horizontal-tree-canvas">{publicTreePeople.length ? <><div className="horizontal-desktop-layout"><HorizontalGenerationView people={publicTreePeople} selectedId={selectedId} onSelect={setSelectedId} lang={lang} canDelete={isAdmin} onDelete={person=>{setAppError("");setPendingDeletePerson(person)}} deleteLabel={lang==="ta"?"உறுப்பினரை நீக்கு":"Delete member"} publicView={isPublicViewer}/></div><div className="horizontal-mobile-layout"><MobileGenerationView people={publicTreePeople} selectedId={selectedId} onSelect={setSelectedId} lang={lang} canDelete={isAdmin} onDelete={person=>{setAppError("");setPendingDeletePerson(person)}} deleteLabel={lang==="ta"?"உறுப்பினரை நீக்கு":"Delete member"} publicView={isPublicViewer}/></div></> : <p className="graph-empty">{canEditPeople ? "Add a family member to start your family tree." : t.empty}</p>}</div> : <div className={`tree-canvas family-canvas-container ${view === "tree" ? "mobile-list-mode" : ""}`}>{people.length ? <><div className="mobile-generation-shell"><div className="mobile-generation-toolbar"><div><strong>{lang==="ta"?"தலைமுறைகள்":"Generations"}</strong><small>{lang==="ta"?"பிறந்த ஆண்டின்படி · மூத்தவர் முதலில்":"Birth year order · oldest first"}</small></div>{isAdmin&&<button type="button" className="secondary-btn" onClick={()=>setView("graph")}>{lang==="ta"?"வரைபடம்":"Open graph"}</button>}</div>{filtered.length?<MobileGenerationView people={filtered} selectedId={selectedId} onSelect={setSelectedId} lang={lang} canDelete={isAdmin} onDelete={person=>{setAppError("");setPendingDeletePerson(person)}} deleteLabel={lang==="ta"?"உறுப்பினரை நீக்கு":"Delete member"}/>:<p className="graph-empty">{lang==="ta"?"இந்த வடிகட்டிகளுக்கு உறுப்பினர்கள் இல்லை":"No family members match these filters."}</p>}</div><div className="desktop-canvas-shell"><FamilyCanvasView people={people} matchingIds={matchingIds} selectedId={selectedId} onSelect={setSelectedId} lang={lang} onLangChange={()=>setLang(current=>current==="en"?"ta":"en")} query={query} onQueryChange={setQuery} view={view} onViewChange={setView} isAdmin={isAdmin} status={status} onStatusChange={()=>setStatus(current=>current==="All"?"Living":current==="Living"?"Deceased":"All")} theme={theme}/></div></> : <p className="graph-empty">{canEditPeople ? "Add a family member to start your family tree." : t.empty}</p>}</div>}
+            <div className="tree-footer">{!isPublicViewer&&<span><i className="legend-dot male-dot"/> Male <i className="legend-dot female-dot"/> Female <i className="legend-dot deceased-dot"/> Deceased</span>}<span>{isPublicViewer?publicTreePeople.length:filtered.length} {lang==="ta"?"உறுப்பினர்கள்":"members"}</span></div>
           </div>
           <aside className="profile-panel panel">
             {selected ? <>
-              <div className="profile-top"><span>{t.profile}</span>{isAdmin && people.length > 1 && <button className="secondary-btn add-relation-btn" onClick={openNewRelationship}><Link2 size={14}/>{t.addLink}</button>}</div>
-              <div className="profile-hero"><Avatar person={selected} size="xl"/><h2>{lang==="ta"&&selected.tamil?selected.tamil:selected.name}</h2><p>{lang==="ta"?selected.name:selected.tamil} · {selected.role}</p><span className={`life-badge ${selected.status==="Living"?"alive":"passed"}`}>{selected.status}</span></div>
+              <div className="profile-top"><span>{t.profile}</span><div className="profile-action-buttons">{canEditPeople&&<button className="secondary-btn add-relation-btn" onClick={openMemberEditor}><Pencil size={14}/>{lang==="ta"?"விவரங்களைத் திருத்து":"Edit details"}</button>}{canAddRelationships && people.length > 1 && <button className="secondary-btn add-relation-btn" onClick={openNewRelationship}><Link2 size={14}/>{t.addLink}</button>}</div></div>
+              <div className="profile-hero"><Avatar person={selected} size="xl"/><h2>{personName(selected,lang)}</h2><p>{lang==="ta"?personName(selected,"en"):selected.tamil||(isPublicViewer?"":selected.role)}{selected.tamil&&!isPublicViewer?` · ${selected.role}`:""}</p>{!isPublicViewer&&<span className={`life-badge ${selected.status==="Living"?"alive":"passed"}`}>{selected.status}</span>}</div>
+              {canEditPeople&&<label className="photo-change-control"><Upload size={14}/>{lang==="ta"?"புகைப்படத்தை மாற்று":"Add / change photo"}<input type="file" accept="image/*" onChange={handleSelectedMemberPhoto} disabled={saving}/></label>}
               <FocusView person={selected} parents={getPeople(selected.parentIds)} spouses={getPeople(selected.spouseIds)} children={getPeople(selected.children)} onSelect={setSelectedId} lang={lang} labels={{parents:t.parents,spouse:t.spouse,children:t.children}}/>
-              <div className="profile-details"><div><small>{t.gender}</small><b>{selected.gender}</b></div><div><small>{t.born}</small><b>{selected.birthYear||"Unknown"}</b></div><div><small>{t.generation}</small><b>{selected.generation}</b></div><div><small>{t.branch}</small><b>{selected.branch}</b></div><div className="wide"><small>{t.native}</small><b><MapPin size={14}/>{selected.place||"Not added"}</b></div></div>
+              {isPublicViewer?<div className="profile-details"><div><small>{t.generation}</small><b>{selected.generation}</b></div></div>:<div className="profile-details"><div><small>{t.gender}</small><b>{selected.gender}</b></div><div><small>{t.born}</small><b>{selected.birthYear||"Unknown"}</b></div><div><small>{lang==="ta"?"இரண்டாம் பெயர்":"Second name"}</small><b>{selected.secondName||"—"}</b></div><div><small>{t.generation}</small><b>{selected.generation}</b></div><div><small>{t.branch}</small><b>{lineFor(selected)}</b></div><div className="wide"><small>{t.native}</small><b><MapPin size={14}/>{selected.place||"Not added"}</b></div></div>}
               <div className="relation-block"><h3>{t.parents}</h3>{getPeople(selected.parentIds).length?getPeople(selected.parentIds).map(p=>connectionRow(p,relationships.find(r=>r.relationshipType==="parent"&&r.fromId===p.id&&r.toId===selected.id))):<p className="muted">No parent links recorded</p>}</div>
               <div className="relation-block"><h3>{t.spouse}</h3>{getPeople(selected.spouseIds).length?getPeople(selected.spouseIds).map(p=>connectionRow(p,relationships.find(r=>r.relationshipType==="spouse"&&((r.fromId===selected.id&&r.toId===p.id)||(r.fromId===p.id&&r.toId===selected.id))))):<p className="muted">No spouse recorded</p>}</div>
               <div className="relation-block"><h3>{t.children}</h3>{getPeople(selected.children).length?getPeople(selected.children).map(p=>connectionRow(p,relationships.find(r=>r.relationshipType==="parent"&&r.fromId===selected.id&&r.toId===p.id))):<p className="muted">No children recorded</p>}</div>
-              {inferredRelations.length>0&&<div className="relation-block inferred-kinship"><h3>{lang==="ta"?"பிற உறவுகள்":"Other family connections"}</h3>{inferredRelations.map(({person,label})=><div className="kinship-line" key={person.id}><PersonCard person={person} compact onClick={()=>setSelectedId(person.id)} lang={lang}/><small>{label}</small></div>)}</div>}
+              {inferredRelations.length>0&&<div className="relation-block inferred-kinship"><h3>{lang==="ta"?"பிற உறவுகள்":"Other family connections"}</h3>{inferredRelations.map(({person,label})=><div className="kinship-line" key={person.id}><PersonCard person={person} compact onClick={()=>setSelectedId(person.id)} lang={lang} publicView={isPublicViewer}/><small>{label}</small></div>)}</div>}
             </>:<div className="empty-profile"><UserRound size={30}/><h3>{t.selectPerson}</h3><p>{t.selectSub}</p></div>}
           </aside>
         </section>}
 
         {activePage==="timeline" && <section className="panel simple-page placeholder-page"><div className="placeholder-icon"><CalendarDays/></div><h2>Heritage timeline</h2><p>Family events will appear here when event recording is added.</p></section>}
 
-        {activePage==="people" && <section className="panel simple-page"><div className="panel-heading"><div><h2>Family members</h2><p>Browse approved family records.</p></div>{canEditPeople && <button className="primary-btn" onClick={()=>setShowAdd(true)}><Plus size={16}/> Add member</button>}</div><div className="people-grid">{filtered.map(p=><PersonCard key={p.id} person={p} selected={selectedId===p.id} onClick={()=>{setSelectedId(p.id);setActivePage("tree")}} lang={lang}/>)}</div>{filtered.length===0&&<p className="muted">{t.empty}</p>}</section>}
+        {activePage==="people" && <section className="panel simple-page"><div className="panel-heading"><div><h2>Family members</h2><p>Browse approved family records.</p></div>{canEditPeople && <button className="primary-btn" onClick={()=>setShowAdd(true)}><Plus size={16}/> Add member</button>}</div><div className="people-grid">{filtered.map(p=><PersonCard key={p.id} person={p} selected={selectedId===p.id} onClick={()=>{setSelectedId(p.id);setActivePage("tree")}} lang={lang} publicView={isPublicViewer}/>)}</div>{filtered.length===0&&<p className="muted">{t.empty}</p>}</section>}
 
+        {activePage==="search" && <section className="panel simple-page family-search-page"><div className="panel-heading"><div><h2>{lang==="ta"?"குடும்ப உறுப்பினர்களைத் தேடு":"Search family members"}</h2><p>{lang==="ta"?"பெயர், பிறந்த ஆண்டு, இடம் மற்றும் குடும்ப விவரங்களால் வடிகட்டுங்கள்.":"Find relatives by name, birth year, location and family details."}</p></div><button type="button" className="secondary-btn" onClick={()=>{setQuery("");setSearchLocation("");setSearchBirthFrom("");setSearchBirthTo("");setGender("All");setStatus("All");setGeneration("All");setBranch("All")}}>{lang==="ta"?"வடிகட்டிகளை அழி":"Clear filters"}</button></div><div className="family-search-filters"><label className="search-box"><Search size={16}/><input value={query} onChange={event=>setQuery(event.target.value)} placeholder={lang==="ta"?"பெயர் / தமிழ் பெயர் / கிளை":"Name, Tamil name, second name"}/>{query&&<button type="button" onClick={()=>setQuery("")}>×</button>}</label>{!isPublicViewer&&<><label>{lang==="ta"?"இடம்":"Location"}<input value={searchLocation} onChange={event=>setSearchLocation(event.target.value)} placeholder={lang==="ta"?"ஊர் அல்லது நகரம்":"Town or city"}/></label><label>{lang==="ta"?"பிறந்த ஆண்டு முதல்":"Birth year from"}<input type="number" inputMode="numeric" min="1800" max="2026" value={searchBirthFrom} onChange={event=>setSearchBirthFrom(event.target.value)}/></label><label>{lang==="ta"?"பிறந்த ஆண்டு வரை":"Birth year to"}<input type="number" inputMode="numeric" min="1800" max="2026" value={searchBirthTo} onChange={event=>setSearchBirthTo(event.target.value)}/></label><label>{t.gender}<select value={gender} onChange={event=>setGender(event.target.value)}><option value="All">All</option><option>Male</option><option>Female</option><option>Other</option></select></label><label>{t.status}<select value={status} onChange={event=>setStatus(event.target.value)}><option value="All">All</option><option value="Living">{t.living}</option><option value="Deceased">{t.deceased}</option></select></label></>}<label>{t.generation}<select value={generation} onChange={event=>setGeneration(event.target.value)}><option value="All">All</option>{generations.map(value=><option key={value} value={value}>{value}</option>)}</select></label>{!isPublicViewer&&<label>{t.branch}<select value={branch} onChange={event=>setBranch(event.target.value)}><option value="All">All</option>{branches.map(value=><option key={value}>{value}</option>)}</select></label>}</div><div className="search-results-heading"><strong>{filtered.length} {lang==="ta"?"முடிவுகள்":"results"}</strong><small>{lang==="ta"?"உறுப்பினரைத் தேர்ந்தெடுத்து குடும்ப மரத்திற்குச் செல்லுங்கள்.":"Select a person to open their place in the family tree."}</small></div><div className="people-grid">{filtered.slice().sort((a,b)=>a.generation-b.generation||compareBirthYear(a,b)).map(person=><PersonCard key={person.id} person={person} selected={selectedId===person.id} onClick={()=>{setSelectedId(person.id);setActivePage("tree");setView("tree")}} lang={lang} publicView={isPublicViewer}/>)}</div>{filtered.length===0&&<p className="muted">{t.empty}</p>}</section>}
+
+        {activePage==="overview" && <FormLinks isAdmin={isAdmin} lang={lang}/>}
         {activePage==="overview" && <section className="panel simple-page"><div className="panel-heading"><div><h2>Welcome to ROOTS</h2><p>Your private space for preserving family connections and memories.</p></div></div><div className="overview-cards"><div><GitBranch/><b>Explore the family tree</b><p>Explore a living network of family relationships.</p><button onClick={()=>setActivePage("tree")}>Open family tree <ChevronRight size={14}/></button></div><div><CalendarDays/><b>Preserve family history</b><p>Record births, marriages and important milestones.</p><button onClick={()=>setActivePage("timeline")}>Open timeline <ChevronRight size={14}/></button></div><div><Users/><b>Grow your family archive</b><p>Add relatives gradually and invite family contributors.</p><button onClick={()=>setShowAdd(true)}>Add a member <ChevronRight size={14}/></button></div></div></section>}
 
         {activePage==="approvals" && <section className="panel simple-page approvals-page"><div className="panel-heading"><div><h2>{t.approvalsTitle}</h2><p>{t.approvalsSub}</p></div>{isAdmin&&<span className="graph-count">{pendingRequests.length} pending</span>}</div>{!isAdmin?<p className="muted">{t.adminOnly}</p>:pendingRequests.length===0?<div className="approvals-empty"><ShieldCheck size={24}/><p>{t.noRequests}</p></div>:<div className="approval-list">{pendingRequests.map(request=><article className="approval-row" key={request.id}><div className="approval-person"><div className="user-avatar">{(request.displayName||request.email||"?").slice(0,1).toUpperCase()}</div><div><b>{request.displayName||"Family member"}</b><span>{request.email}</span><small>{t.requestedBy}</small></div></div><div className="approval-actions"><button className="primary-btn" onClick={()=>reviewAccessRequest(request,"approve","member")} disabled={reviewingRequestId===request.id}><Check size={14}/>{t.approveMember}</button><button className="secondary-btn" onClick={()=>reviewAccessRequest(request,"approve","contributor")} disabled={reviewingRequestId===request.id}><Check size={14}/>{t.approveContributor}</button><button className="text-danger-btn" onClick={()=>reviewAccessRequest(request,"reject")} disabled={reviewingRequestId===request.id}>{t.rejectRequest}</button></div></article>)}</div>}</section>}
 
-        {["geography","albums","settings"].includes(activePage) && <section className="panel simple-page placeholder-page"><div className="placeholder-icon">{activePage==="geography"?<MapPin/>:activePage==="albums"?<Image/>:<Settings2/>}</div><h2>{navItems.find(n=>n[0]===activePage)?.[1]}</h2><p>This module is planned for the next development phase. The interface and data model will be connected to secure cloud services before real family information is uploaded.</p>{activePage==="geography"&&<div className="map-placeholder"><MapPin size={24}/><b>Family geography map</b><span>Native places and current locations will appear here.</span></div>}{activePage==="albums"&&<div className="map-placeholder"><Upload size={24}/><b>Private family albums</b><span>Invited members will be able to contribute photographs.</span></div>}</section>}
+        {activePage==="settings" && <section className="panel simple-page data-tools-page"><div className="panel-heading"><div><h2>{lang==="ta"?"தரவு மற்றும் காப்புப்பிரதி":"Data & backup"}</h2><p>{lang==="ta"?"உங்கள் குடும்பப் பதிவுகளைப் பதிவிறக்கவும் அல்லது பழைய பதிவுகளைப் புதுப்பிக்கவும்.":"Download a copy of your family records or update older records to the current format."}</p></div></div><FormImport familyId={familyId} authUser={authUser} people={people} isAdmin={isAdmin} lang={lang}/><ImportPanel familyId={familyId} authUser={authUser} people={people} relationships={relationships} isAdmin={isAdmin} lang={lang}/><div className="data-tool-card"><div className="data-tool-icon"><Download size={19}/></div><div className="data-tool-copy"><h3>{lang==="ta"?"குடும்பத் தரவை ஏற்றுமதி செய்":"Export family data"}</h3><p>{lang==="ta"?"முழுமையான காப்புப்பிரதிக்கான JSON அல்லது விரிதாளுக்கான CSV.":"Download a complete JSON backup, including connections and photos, or a CSV member list."}</p><div className="data-tool-actions"><button className="primary-btn" onClick={exportFamilyJson}><Download size={15}/>{lang==="ta"?"முழு காப்புப்பிரதி (JSON)":"Full backup (JSON)"}</button><button className="secondary-btn" onClick={exportFamilyCsv}><Download size={15}/>{lang==="ta"?"உறுப்பினர் பட்டியல் (CSV)":"Member list (CSV)"}</button></div></div></div>{isAdmin&&<div className="data-tool-card"><div className="data-tool-icon"><RefreshCw size={19}/></div><div className="data-tool-copy"><h3>{lang==="ta"?"பழைய குடும்பப் பதிவுகளைப் புதுப்பி":"Update existing family records"}</h3><p>{lang==="ta"?"பெற்றோர் இணைப்புகளிலிருந்து தலைமுறை எண்களை மீண்டும் கணக்கிட்டு, காலியான இரண்டாம் பெயர்களில் தந்தையின் பெயரை நிரப்பும்.":"Recalculate generations from parent links and fill blank second names from a linked father when available. Existing names and photos are preserved."}</p><button className="secondary-btn" onClick={updateExistingFamilyRecords} disabled={saving}><RefreshCw size={15}/>{saving?(lang==="ta"?"புதுப்பிக்கிறது…":"Updating…"):(lang==="ta"?"பதிவுகளைப் புதுப்பி":"Apply updates to existing records")}</button></div></div>}</section>}
+        {activePage==="geography" && <section className="panel simple-page family-map-page"><div className="panel-heading"><div><h2>{lang==="ta"?"குடும்ப இடங்கள்":"Family locations"}</h2><p>{lang==="ta"?"உறுப்பினர்கள் பதிவு செய்த ஊர்களை வரைபடத்தில் திறக்கவும்.":"Browse recorded towns and open a location on the map."}</p></div><span className="graph-count">{mapLocations.length} {lang==="ta"?"இடங்கள்":"locations"}</span></div><div className="map-privacy-note">{lang==="ta"?"நீங்கள் இடத்தைத் திறக்கும் போது அந்த இடப் பெயர் மட்டும் OpenStreetMap-க்கு அனுப்பப்படும்; குடும்ப உறுப்பினர் பெயர்கள் பகிரப்படாது.":"A map opens only when you choose a location. Only that place name is sent to OpenStreetMap; member names are not."}</div>{mapLocations.length?<div className="family-location-grid">{mapLocations.map(location=><article className="family-location-card" key={location.place.normalize("NFKC").toLocaleLowerCase()}><header><div className="location-pin"><MapPin size={17}/></div><div><h3>{location.place}</h3><small>{location.people.length} {location.people.length===1?"member":"members"}</small></div><a href={`https://www.openstreetmap.org/search?query=${encodeURIComponent(location.place)}`} target="_blank" rel="noopener noreferrer" className="map-open-link">{lang==="ta"?"வரைபடத்தைத் திற":"Open map"}<ChevronRight size={14}/></a></header><div className="location-members">{location.people.slice().sort(compareBirthYear).map(person=><button type="button" key={person.id} onClick={()=>{setSelectedId(person.id);setActivePage("tree");setView("tree")}}><Avatar person={person} size="sm"/><span><strong>{personName(person,lang)}</strong><small>{person.birthYear||"Year unknown"} · {lineFor(person)}</small></span><ChevronRight size={14}/></button>)}</div></article>)}</div>:<div className="map-empty-state"><MapPin size={24}/><h3>{lang==="ta"?"இடங்கள் இன்னும் சேர்க்கப்படவில்லை":"No family locations yet"}</h3><p>{lang==="ta"?"ஒரு உறுப்பினரின் விவரங்களைத் திருத்தி ஊர் அல்லது நகரத்தைச் சேர்க்கவும்.":"Add a town or city to a member’s Location field to see it here."}</p></div>}</section>}
+        {activePage==="albums" && <section className="panel simple-page placeholder-page"><div className="placeholder-icon"><Image/></div><h2>{navItems.find(n=>n[0]===activePage)?.[1]}</h2><p>This module is planned for the next development phase.</p><div className="map-placeholder"><Upload size={24}/><b>Private family albums</b><span>Invited members will be able to contribute photographs.</span></div></section>}
       </div>
       <footer className="footer"><span>ROOTS · Our Family Heritage</span><span>Private family workspace · {familyId}</span></footer>
     </main>
 
     {showAdd && <div className="modal-backdrop" onClick={()=>setShowAdd(false)}><form className="modal" onSubmit={addMember} onClick={e=>e.stopPropagation()}><div className="modal-heading"><div><h2>{t.addTitle}</h2><p>This record is saved to the family database.</p></div><button type="button" className="icon-btn" onClick={()=>setShowAdd(false)}><X size={18}/></button></div>
       <label>{t.fullName}<input required value={newPerson.name} onChange={e=>updateName("name",e.target.value)}/></label>
+      <label>{lang==="ta"?"இரண்டாம் பெயர் (தந்தை / குடும்பப் பெயர்)":"Second name (father or family name)"}<input value={newPerson.secondName} onChange={e=>{setNewPerson(current=>({...current,secondName:e.target.value}));setDuplicateConfirmed(false)}} placeholder={lang==="ta"?"தெரிந்தால் உள்ளிடவும்":"Enter if known"}/></label>
+      <small className="field-hint">{lang==="ta"?"ஒத்த பெயர்களை வேறுபடுத்த உதவும். தந்தை இணைக்கப்பட்டிருந்தால், இந்தப் பெயர் அவரிடமிருந்து தானாகக் காட்டப்படும்.":"Helps distinguish people with similar names. If left blank, a linked father’s name is used automatically when available."}</small>
       <label>{t.tamilName}<input value={newPerson.tamil} onChange={e=>updateName("tamil",e.target.value)}/></label>
       <p className="field-hint">{t.nameHint}</p>
       {hasSimilarName&&<><p className={hasDuplicatePerson?"connection-error":"duplicate-warning"} role="status">{hasDuplicatePerson?t.duplicatePerson:t.possibleDuplicate}</p><label className="duplicate-confirm"><input type="checkbox" checked={duplicateConfirmed} onChange={e=>setDuplicateConfirmed(e.target.checked)}/>{t.duplicateConfirm}</label></>}
       <div className="translation-actions"><button type="button" className="secondary-btn" onClick={suggestOtherName} disabled={suggestingName||(!newPerson.name.trim()&&!newPerson.tamil.trim())}>{t.suggestName}</button>{suggestingName&&<small className="transliteration-loading" role="status"><span className="transliteration-spinner" aria-hidden="true"/>{t.suggestingName}</small>}{suggestionMessage&&!suggestingName&&<small role="status">{suggestionMessage}</small>}</div>
+      <div className="member-photo-field"><Avatar person={{...newPerson}} size="md"/><label className="photo-change-control"><Upload size={14}/>{newPerson.photoData?(lang==="ta"?"புகைப்படத்தை மாற்று":"Change photo"):(lang==="ta"?"புகைப்படத்தைச் சேர்":"Add photo")}<input type="file" accept="image/*" onChange={handleNewMemberPhoto} disabled={saving}/></label><small>{lang==="ta"?"புகைப்படம் சுருக்கப்பட்டு குடும்பப் பதிவில் சேமிக்கப்படும்.":"Photos are resized before being saved with the family record."}</small></div>
       <div className="form-row"><label>{t.gender}<select value={newPerson.gender} onChange={e=>setNewPerson({...newPerson,gender:e.target.value})}><option>Female</option><option>Male</option><option>Other</option></select></label><label>{t.year}<input type="number" min="1800" max="2026" value={newPerson.birthYear} onChange={e=>{setNewPerson({...newPerson,birthYear:e.target.value});setDuplicateConfirmed(false)}}/></label></div>
       <label>{t.location}<input value={newPerson.place} onChange={e=>setNewPerson({...newPerson,place:e.target.value})} placeholder="Town / city, state"/></label>
-      <div className="form-row"><label>{t.generation}<input type="number" min="1" value={newPerson.generation} onChange={e=>setNewPerson({...newPerson,generation:e.target.value})}/></label><label>{t.status}<select value={newPerson.status} onChange={e=>setNewPerson({...newPerson,status:e.target.value})}><option>Living</option><option>Deceased</option></select></label></div>
-      <label>{t.branch}<input value={newPerson.branch} onChange={e=>setNewPerson({...newPerson,branch:e.target.value})}/></label>
+      <div className="form-row"><label>{t.generation}<input value={lang==="ta"?`தானாக · ${newPerson.generation}`:`Automatic · ${newPerson.generation}`} readOnly/><small className="field-hint">{lang==="ta"?"மூதாதையர் 1-ஆம் தலைமுறை; ஒவ்வொரு பெற்றோர் இணைப்பும் அடுத்த தலைமுறையை கணக்கிடும்.":"Roots start at 1; each parent link calculates the next generation."}</small></label><label>{t.status}<select value={newPerson.status} onChange={e=>setNewPerson({...newPerson,status:e.target.value})}><option>Living</option><option>Deceased</option></select></label></div>
+      <label>{t.branch}<input list="roots-branches" value={newPerson.branch} onChange={e=>setNewPerson({...newPerson,branch:e.target.value})}/><datalist id="roots-branches">{branches.map(item=><option key={item} value={item}/>)}</datalist><small className="field-hint">{lang==="ta"?"கிளை என்பது குடும்பத்தின் பெரிய வம்ச வரிசை. இருக்கும் பெயரை மீண்டும் பயன்படுத்துங்கள்; புதிய குடும்ப வரிசை என்றால் மட்டுமே புதிதாக உருவாக்கவும்.":"A branch is a major family lineage, not a town or current address. Reuse an existing branch name; create one only for a distinct family line."}</small></label>
+      {appError&&<p className="connection-error" role="alert">{appError}</p>}
       <div className="modal-actions"><button type="button" className="secondary-btn" onClick={()=>setShowAdd(false)}>{t.cancel}</button><button type="submit" className="primary-btn" disabled={saving||(hasSimilarName&&!duplicateConfirmed)}><Plus size={16}/>{saving?"Saving…":t.save}</button></div>
+    </form></div>}
+    {showEditPerson&&selected&&editPerson&&<div className="modal-backdrop" onClick={()=>!saving&&setShowEditPerson(false)}><form className="modal" onSubmit={saveEditedPerson} onClick={e=>e.stopPropagation()}><div className="modal-heading"><div><h2>{lang==="ta"?"உறுப்பினர் விவரங்களைத் திருத்து":"Edit family member"}</h2><p>{personName(selected,lang)}</p></div><button type="button" className="icon-btn" onClick={()=>setShowEditPerson(false)} disabled={saving}><X size={18}/></button></div>
+      <label>{t.fullName}<input required value={editPerson.name} onChange={e=>setEditPerson(current=>({...current,name:e.target.value}))}/></label>
+      <label>{lang==="ta"?"இரண்டாம் பெயர்":"Second name"}<input value={editPerson.secondName} onChange={e=>setEditPerson(current=>({...current,secondName:e.target.value}))} placeholder={lang==="ta"?"தெரிந்தால் உள்ளிடவும்":"Enter if known"}/></label>
+      <small className="field-hint">{lang==="ta"?"காலியாக இருந்தால் இணைக்கப்பட்ட தந்தையின் பெயர் பயன்படுத்தப்படும்.":"If left blank, the linked father's name will be used when available."}</small>
+      <label>{t.tamilName}<input value={editPerson.tamil} onChange={e=>setEditPerson(current=>({...current,tamil:e.target.value}))}/></label>
+      <div className="form-row"><label>{t.gender}<select value={editPerson.gender} onChange={e=>setEditPerson(current=>({...current,gender:e.target.value}))}><option>Female</option><option>Male</option><option>Other</option><option>Unknown</option></select></label><label>{t.year}<input type="number" min="1800" max="2026" value={editPerson.birthYear} onChange={e=>setEditPerson(current=>({...current,birthYear:e.target.value}))}/></label></div>
+      <label>{t.location}<input value={editPerson.place} onChange={e=>setEditPerson(current=>({...current,place:e.target.value}))} placeholder="Town / city, state"/></label>
+      <div className="form-row"><label>{t.generation}<input readOnly value={`${lang==="ta"?"தானாக":"Automatic"} · ${selected.generation}`}/><small className="field-hint">{lang==="ta"?"பெற்றோர் இணைப்புகளிலிருந்து கணக்கிடப்படுகிறது.":"Calculated from parent connections."}</small></label><label>{t.status}<select value={editPerson.status} onChange={e=>setEditPerson(current=>({...current,status:e.target.value}))}><option>Living</option><option>Deceased</option><option>Unknown</option></select></label></div>
+      <label>{t.branch}<input list="edit-roots-branches" value={editPerson.branch} onChange={e=>setEditPerson(current=>({...current,branch:e.target.value}))}/><datalist id="edit-roots-branches">{branches.map(item=><option key={item} value={item}/>)}</datalist><small className="field-hint">{lang==="ta"?"குடும்பத்தின் வம்சக் கிளையைத் தேர்ந்தெடுக்கவும்.":"Choose the member's family lineage."}</small></label>
+      {appError&&<p className="connection-error" role="alert">{appError}</p>}
+      <div className="modal-actions"><button type="button" className="secondary-btn" onClick={()=>setShowEditPerson(false)} disabled={saving}>{t.cancel}</button><button type="submit" className="primary-btn" disabled={saving}><Check size={15}/>{saving?(lang==="ta"?"சேமிக்கிறது…":"Saving…"):(lang==="ta"?"விவரங்களைச் சேமி":"Save details")}</button></div>
     </form></div>}
     {showLink && selected && <div className="modal-backdrop" onClick={closeRelationshipModal}><form className="modal" onSubmit={addRelationship} onClick={e=>e.stopPropagation()}><div className="modal-heading"><div><h2>{editingRelationship?t.editLink:t.addLink}</h2><p>{lang==="ta"&&selected.tamil?selected.tamil:selected.name}</p></div><button type="button" className="icon-btn" onClick={closeRelationshipModal}><X size={18}/></button></div>
       <label>{t.relationLabel}<select value={linkMode} onChange={e=>{setLinkMode(e.target.value);setLinkContextParentId("");setLinkOtherParentId("");setLinkSharedParentId("")}}><option value="child">{t.parentOf}</option><option value="parent">{t.childOf}</option><option value="spouse">{t.spouseOf}</option>{!editingRelationship&&<><option value="sibling">{t.siblingOf}</option><option value="grandparent">{t.grandparentOf}</option><option value="grandchild">{t.grandchildOf}</option><option value="aunt_uncle">{t.auntUncleOf}</option><option value="cousin">{t.cousinOf}</option></>}</select></label>
-      <label>{t.choosePerson}<select required value={linkTargetId} onChange={e=>{setLinkTargetId(e.target.value);setLinkContextParentId("");setLinkOtherParentId("");setLinkSharedParentId("")}}><option value="">Select a family member…</option>{people.filter(person=>person.id!==selected.id).map(person=><option key={person.id} value={person.id}>{lang==="ta"&&person.tamil?person.tamil:person.name}</option>)}</select></label>
-      {!editingRelationship&&["grandchild","aunt_uncle","cousin"].includes(linkMode)&&<label>{t.contextParent}<select required value={linkContextParentId} onChange={e=>{setLinkContextParentId(e.target.value);setLinkSharedParentId("")}}><option value="">Choose the family-line parent…</option>{getPeople(linkMode==="aunt_uncle"?people.find(person=>person.id===linkTargetId)?.parentIds:selected.parentIds).map(person=><option key={person.id} value={person.id}>{lang==="ta"&&person.tamil?person.tamil:person.name}</option>)}</select></label>}
-      {!editingRelationship&&linkMode==="sibling"&&<label>{t.sharedParent}<select required value={linkSharedParentId} onChange={e=>setLinkSharedParentId(e.target.value)}><option value="">Choose a shared recorded parent…</option>{getPeople(selected.parentIds).map(person=><option key={person.id} value={person.id}>{lang==="ta"&&person.tamil?person.tamil:person.name}</option>)}</select></label>}
-      {!editingRelationship&&linkMode==="aunt_uncle"&&<label>{t.sharedGrandparent}<select required value={linkSharedParentId} onChange={e=>setLinkSharedParentId(e.target.value)}><option value="">Choose a grandparent…</option>{getPeople(people.find(person=>person.id===linkContextParentId)?.parentIds).map(person=><option key={person.id} value={person.id}>{lang==="ta"&&person.tamil?person.tamil:person.name}</option>)}</select></label>}
-      {!editingRelationship&&["grandparent","cousin"].includes(linkMode)&&<label>{t.relativeParent}<select required value={linkOtherParentId} onChange={e=>setLinkOtherParentId(e.target.value)}><option value="">Choose the parent for this family path…</option>{people.filter(person=>person.id!==selected.id&&person.id!==linkTargetId).map(person=><option key={person.id} value={person.id}>{lang==="ta"&&person.tamil?person.tamil:person.name}</option>)}</select><small className="field-hint">{linkMode==="cousin"?"This person will be recorded as the cousin's parent, then linked through the shared grandparent.":"ROOTS will link this person as the grandparent of the selected relative through this parent."}</small></label>}
-      {!editingRelationship&&linkMode==="cousin"&&<label>{t.sharedGrandparent}<select required value={linkSharedParentId} onChange={e=>setLinkSharedParentId(e.target.value)}><option value="">Choose a recorded grandparent…</option>{getPeople(people.find(person=>person.id===linkContextParentId)?.parentIds).map(person=><option key={person.id} value={person.id}>{lang==="ta"&&person.tamil?person.tamil:person.name}</option>)}</select></label>}
+      <label>{t.choosePerson}<select required value={linkTargetId} onChange={e=>{setLinkTargetId(e.target.value);setLinkContextParentId("");setLinkOtherParentId("");setLinkSharedParentId("")}}><option value="">Select a family member…</option>{people.filter(person=>person.id!==selected.id).map(person=><option key={person.id} value={person.id}>{personName(person,lang)}</option>)}</select></label>
+      {!editingRelationship&&["grandchild","aunt_uncle","cousin"].includes(linkMode)&&<label>{t.contextParent}<select required value={linkContextParentId} onChange={e=>{setLinkContextParentId(e.target.value);setLinkSharedParentId("")}}><option value="">Choose the family-line parent…</option>{getPeople(linkMode==="aunt_uncle"?people.find(person=>person.id===linkTargetId)?.parentIds:selected.parentIds).map(person=><option key={person.id} value={person.id}>{personName(person,lang)}</option>)}</select></label>}
+      {!editingRelationship&&linkMode==="sibling"&&<label>{t.sharedParent}<select required value={linkSharedParentId} onChange={e=>setLinkSharedParentId(e.target.value)}><option value="">Choose a shared recorded parent…</option>{getPeople(selected.parentIds).map(person=><option key={person.id} value={person.id}>{personName(person,lang)}</option>)}</select></label>}
+      {!editingRelationship&&linkMode==="aunt_uncle"&&<label>{t.sharedGrandparent}<select required value={linkSharedParentId} onChange={e=>setLinkSharedParentId(e.target.value)}><option value="">Choose a grandparent…</option>{getPeople(people.find(person=>person.id===linkContextParentId)?.parentIds).map(person=><option key={person.id} value={person.id}>{personName(person,lang)}</option>)}</select></label>}
+      {!editingRelationship&&["grandparent","cousin"].includes(linkMode)&&<label>{t.relativeParent}<select required value={linkOtherParentId} onChange={e=>setLinkOtherParentId(e.target.value)}><option value="">Choose the parent for this family path…</option>{people.filter(person=>person.id!==selected.id&&person.id!==linkTargetId).map(person=><option key={person.id} value={person.id}>{personName(person,lang)}</option>)}</select><small className="field-hint">{linkMode==="cousin"?"This person will be recorded as the cousin's parent, then linked through the shared grandparent.":"ROOTS will link this person as the grandparent of the selected relative through this parent."}</small></label>}
+      {!editingRelationship&&linkMode==="cousin"&&<label>{t.sharedGrandparent}<select required value={linkSharedParentId} onChange={e=>setLinkSharedParentId(e.target.value)}><option value="">Choose a recorded grandparent…</option>{getPeople(people.find(person=>person.id===linkContextParentId)?.parentIds).map(person=><option key={person.id} value={person.id}>{personName(person,lang)}</option>)}</select></label>}
       {!editingRelationship&&["sibling","grandparent","grandchild","aunt_uncle","cousin"].includes(linkMode)&&<p className="field-hint relationship-path-hint">{t.relationshipPathHint}</p>}
       {appError && <p className="connection-error">{appError}</p>}
       <div className="modal-actions"><button type="button" className="secondary-btn" onClick={closeRelationshipModal}>{t.cancel}</button><button type="submit" className="primary-btn" disabled={saving||!linkTargetId}><Link2 size={16}/>{saving?"Saving…":editingRelationship?t.updateLink:t.saveLink}</button></div>

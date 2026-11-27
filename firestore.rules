@@ -9,6 +9,14 @@ service cloud.firestore {
       return /databases/$(database)/documents/families/$(familyId)/members/$(userId);
     }
 
+    function privatePersonPath(familyId, personId) {
+      return /databases/$(database)/documents/families/$(familyId)/people/$(personId);
+    }
+
+    function privateRelationshipPath(familyId, relationshipId) {
+      return /databases/$(database)/documents/families/$(familyId)/relationships/$(relationshipId);
+    }
+
     function isApprovedMember(familyId) {
       return signedIn()
         && exists(memberPath(familyId, request.auth.uid))
@@ -35,7 +43,7 @@ service cloud.firestore {
         ])
         && person.keys().hasOnly([
           'fullName', 'tamilName', 'gender', 'birthYear', 'lifeStatus', 'generation',
-          'branch', 'place', 'familyRole', 'createdBy', 'createdAt', 'updatedAt'
+          'branch', 'place', 'familyRole', 'createdBy', 'createdAt', 'updatedAt', 'secondName', 'photoData'
         ])
         && person.fullName is string
         && person.fullName.size() > 0
@@ -44,7 +52,49 @@ service cloud.firestore {
         && person.generation is int
         && person.generation >= 1
         && person.branch is string
+        && (!('secondName' in person.keys()) || person.secondName == null || (person.secondName is string && person.secondName.size() <= 120))
+        && (!('photoData' in person.keys()) || person.photoData == null || (person.photoData is string && person.photoData.size() <= 420000))
         && person.createdBy is string;
+    }
+
+    function validPublicPerson(person) {
+      return person.keys().hasAll(['fullName', 'tamilName', 'secondName', 'generation'])
+        && person.keys().hasOnly(['fullName', 'tamilName', 'secondName', 'generation'])
+        && person.fullName is string
+        && person.fullName.size() > 0
+        && (person.tamilName == null || person.tamilName is string)
+        && (person.secondName == null || person.secondName is string)
+        && person.generation is int
+        && person.generation >= 1;
+    }
+
+    function matchesPrivatePerson(familyId, personId, person) {
+      let path = privatePersonPath(familyId, personId);
+      return isApprovedMember(familyId)
+        && exists(path)
+        && get(path).data.fullName == person.fullName
+        && get(path).data.tamilName == person.tamilName
+        && get(path).data.get('secondName', null) == person.secondName;
+    }
+
+    function validPublicRelationship(familyId, relationship) {
+      return relationship.keys().hasAll(['fromId', 'toId', 'relationshipType'])
+        && relationship.keys().hasOnly(['fromId', 'toId', 'relationshipType'])
+        && relationship.fromId is string
+        && relationship.toId is string
+        && relationship.fromId != relationship.toId
+        && relationship.relationshipType in ['parent', 'spouse']
+        && existsAfter(/databases/$(database)/documents/families/$(familyId)/public_people/$(relationship.fromId))
+        && existsAfter(/databases/$(database)/documents/families/$(familyId)/public_people/$(relationship.toId));
+    }
+
+    function matchesPrivateRelationship(familyId, relationshipId, relationship) {
+      let path = privateRelationshipPath(familyId, relationshipId);
+      return isApprovedMember(familyId)
+        && exists(path)
+        && get(path).data.fromId == relationship.fromId
+        && get(path).data.toId == relationship.toId
+        && get(path).data.relationshipType == relationship.relationshipType;
     }
 
     match /families/{familyId} {
@@ -110,7 +160,7 @@ service cloud.firestore {
 
       match /relationships/{relationshipId} {
         allow read: if isApprovedMember(familyId);
-        allow create: if canManageFamily(familyId)
+        allow create: if isApprovedMember(familyId)
           && request.resource.data.keys().hasAll(['fromId', 'toId', 'relationshipType', 'status', 'createdBy', 'createdAt'])
           && request.resource.data.keys().hasOnly(['fromId', 'toId', 'relationshipType', 'status', 'createdBy', 'createdAt'])
           && request.resource.data.fromId is string
@@ -134,6 +184,22 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/families/$(familyId)/people/$(request.resource.data.fromId))
           && exists(/databases/$(database)/documents/families/$(familyId)/people/$(request.resource.data.toId));
         allow delete: if canManageFamily(familyId);
+      }
+
+      // Public visitors can only read this sanitized, owner-published copy.
+      // The private people and relationship collections above remain protected.
+      match /public_people/{personId} {
+        allow read: if true;
+        allow create, update: if validPublicPerson(request.resource.data)
+          && matchesPrivatePerson(familyId, personId, request.resource.data);
+        allow delete: if isApprovedMember(familyId) && !exists(privatePersonPath(familyId, personId));
+      }
+
+      match /public_relationships/{relationshipId} {
+        allow read: if true;
+        allow create, update: if validPublicRelationship(familyId, request.resource.data)
+          && matchesPrivateRelationship(familyId, relationshipId, request.resource.data);
+        allow delete: if isApprovedMember(familyId) && !exists(privateRelationshipPath(familyId, relationshipId));
       }
 
       match /{document=**} {

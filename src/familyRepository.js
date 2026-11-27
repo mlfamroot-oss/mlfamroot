@@ -9,9 +9,13 @@ const normalizedName = value => String(value || "").normalize("NFKC").toLocaleLo
 
 export function isDuplicatePerson(existing, candidate) {
   if (normalizedName(existing.name) !== normalizedName(candidate.name)) return false;
+  const existingSecond = normalizedName(existing.secondName);
+  const candidateSecond = normalizedName(candidate.secondName);
+  if (existingSecond && candidateSecond && existingSecond !== candidateSecond) return false;
   const existingYear = existing.birthYear ? Number(existing.birthYear) : null;
   const candidateYear = candidate.birthYear ? Number(candidate.birthYear) : null;
-  if (existingYear && candidateYear) return existingYear === candidateYear;
+  if (existingYear && candidateYear) return existingYear === candidateYear && (!existingSecond || !candidateSecond || existingSecond === candidateSecond);
+  if (existingSecond && candidateSecond) return existingSecond === candidateSecond;
   const existingTamil = normalizedName(existing.tamil);
   const candidateTamil = normalizedName(candidate.tamil);
   return Boolean(existingTamil && candidateTamil && existingTamil === candidateTamil);
@@ -19,6 +23,67 @@ export function isDuplicatePerson(existing, candidate) {
 
 function mapFamilyRecords(peopleDocuments, relationshipDocuments) {
   const relationships = relationshipDocuments.map(snapshot => ({ id: snapshot.id, ...snapshot.data() }));
+  const ids = new Set(peopleDocuments.map(snapshot=>snapshot.id));
+  const parentMap = new Map();
+  relationships.filter(r=>r.relationshipType==="parent"&&ids.has(r.fromId)&&ids.has(r.toId)).forEach(r=>{
+    const list=parentMap.get(r.toId)||[];list.push(r.fromId);parentMap.set(r.toId,list);
+  });
+  // Compute generations from parent links only. Strongly connected parent
+  // loops are collapsed into one reviewable tier so bad links can never push
+  // generations toward the number of people in the database. Spouse links do
+  // not move someone to a different generation.
+  const childrenByParent = new Map([...ids].map(id => [id, []]));
+  parentMap.forEach((parents, childId) => parents.forEach(parentId => childrenByParent.get(parentId)?.push(childId)));
+  let nextIndex = 0;
+  const indexById = new Map();
+  const lowById = new Map();
+  const stack = [];
+  const onStack = new Set();
+  const components = [];
+  const visit = id => {
+    indexById.set(id, nextIndex);
+    lowById.set(id, nextIndex);
+    nextIndex += 1;
+    stack.push(id);
+    onStack.add(id);
+    (childrenByParent.get(id) || []).forEach(childId => {
+      if (!indexById.has(childId)) {
+        visit(childId);
+        lowById.set(id, Math.min(lowById.get(id), lowById.get(childId)));
+      } else if (onStack.has(childId)) {
+        lowById.set(id, Math.min(lowById.get(id), indexById.get(childId)));
+      }
+    });
+    if (lowById.get(id) === indexById.get(id)) {
+      const component = [];
+      let memberId;
+      do {
+        memberId = stack.pop();
+        onStack.delete(memberId);
+        component.push(memberId);
+      } while (memberId !== id);
+      components.push(component);
+    }
+  };
+  ids.forEach(id => { if (!indexById.has(id)) visit(id); });
+  const componentFor = new Map();
+  components.forEach((component, componentId) => component.forEach(id => componentFor.set(id, componentId)));
+  const componentParents = components.map(() => new Set());
+  parentMap.forEach((parents, childId) => parents.forEach(parentId => {
+    const childComponent = componentFor.get(childId);
+    const parentComponent = componentFor.get(parentId);
+    if (childComponent !== parentComponent) componentParents[childComponent].add(parentComponent);
+  }));
+  const componentGeneration = new Map();
+  const generationFor = componentId => {
+    if (componentGeneration.has(componentId)) return componentGeneration.get(componentId);
+    const parents = [...componentParents[componentId]];
+    const generation = parents.length ? Math.max(...parents.map(generationFor)) + 1 : 1;
+    componentGeneration.set(componentId, generation);
+    return generation;
+  };
+  components.forEach((_, componentId) => generationFor(componentId));
+  const generationMemo = new Map([...ids].map(id => [id, componentGeneration.get(componentFor.get(id)) || 1]));
   const people = peopleDocuments.map(snapshot => {
     const data = snapshot.data();
     const parentIds = relationships.filter(r => r.relationshipType === "parent" && r.toId === snapshot.id).map(r => r.fromId);
@@ -27,11 +92,18 @@ function mapFamilyRecords(peopleDocuments, relationshipDocuments) {
     return {
       id: snapshot.id,
       name: data.fullName || "",
+      secondName: data.secondName || (()=>{
+        const father=(parentIds||[]).map(id=>peopleDocuments.find(item=>item.id===id)).find(item=>item?.data().gender==="male");
+        return father?.data().fullName || "";
+      })(),
+      storedSecondName: data.secondName ?? null,
+      storedTamilName: data.tamilName ?? null,
       tamil: data.tamilName || "",
+      photoData: data.photoData || "",
       gender: data.gender ? data.gender[0].toUpperCase() + data.gender.slice(1) : "Unknown",
       birthYear: data.birthYear ?? null,
       status: data.lifeStatus ? data.lifeStatus[0].toUpperCase() + data.lifeStatus.slice(1) : "Unknown",
-      generation: data.generation || 1,
+      generation: generationMemo.get(snapshot.id) || 1,
       branch: data.branch || "Family",
       place: data.place || "",
       role: data.familyRole || "Family member",
@@ -58,6 +130,16 @@ export async function loadFamily(familyId, userId) {
   return { member, request, ...mapFamilyRecords(peopleSnapshot.docs, relationSnapshot.docs) };
 }
 
+// Anyone may read this deliberately limited copy. Photos, birth years, status,
+// gender, branch labels, locations and account metadata are never copied here.
+export async function loadPublicFamily(familyId) {
+  const [peopleSnapshot, relationshipSnapshot] = await Promise.all([
+    getDocs(familyCollection(familyId, "public_people")),
+    getDocs(familyCollection(familyId, "public_relationships")),
+  ]);
+  return mapFamilyRecords(peopleSnapshot.docs, relationshipSnapshot.docs);
+}
+
 export function watchFamily(familyId, onChange, onError) {
   let peopleDocuments = null;
   let relationDocuments = null;
@@ -75,11 +157,82 @@ export function watchFamily(familyId, onChange, onError) {
   return () => { stopPeople(); stopRelationships(); };
 }
 
+export function watchPublicFamily(familyId, onChange, onError) {
+  let peopleDocuments = null;
+  let relationDocuments = null;
+  const publishWhenReady = () => {
+    if (peopleDocuments && relationDocuments) onChange(mapFamilyRecords(peopleDocuments, relationDocuments));
+  };
+  const stopPeople = onSnapshot(familyCollection(familyId, "public_people"), snapshot => {
+    peopleDocuments = snapshot.docs;
+    publishWhenReady();
+  }, onError);
+  const stopRelationships = onSnapshot(familyCollection(familyId, "public_relationships"), snapshot => {
+    relationDocuments = snapshot.docs;
+    publishWhenReady();
+  }, onError);
+  return () => { stopPeople(); stopRelationships(); };
+}
+
+export async function publishPublicFamily(familyId, people, relationships) {
+  const publicPeople = familyCollection(familyId, "public_people");
+  const publicRelationships = familyCollection(familyId, "public_relationships");
+  const [existingPeople, existingRelationships] = await Promise.all([
+    getDocs(publicPeople),
+    getDocs(publicRelationships),
+  ]);
+  const personIds = new Set(people.map(person => person.id));
+  const safePeople = people.map(person => ({
+    ref: doc(publicPeople, person.id),
+    data: {
+      fullName: String(person.name || ""),
+      tamilName: person.storedTamilName,
+      secondName: person.storedSecondName,
+      generation: Math.max(1, Number(person.generation) || 1),
+    },
+  }));
+  const safeRelationships = relationships.filter(relationship =>
+    ["parent", "spouse"].includes(relationship.relationshipType)
+      && personIds.has(relationship.fromId)
+      && personIds.has(relationship.toId)
+  ).map(relationship => ({
+    ref: doc(publicRelationships, relationship.id),
+    data: {
+      fromId: relationship.fromId,
+      toId: relationship.toId,
+      relationshipType: relationship.relationshipType,
+    },
+  }));
+  const existingPeopleById = new Map(existingPeople.docs.map(snapshot => [snapshot.id, snapshot.data()]));
+  const existingRelationshipsById = new Map(existingRelationships.docs.map(snapshot => [snapshot.id, snapshot.data()]));
+  const unchanged = (before, after) => before && Object.keys(after).every(key => before[key] === after[key]);
+  const currentPeopleIds = new Set(safePeople.map(item => item.ref.id));
+  const currentRelationshipIds = new Set(safeRelationships.map(item => item.ref.id));
+  const operations = [
+    ...safePeople.filter(item => !unchanged(existingPeopleById.get(item.ref.id), item.data)).map(item => ({ type: "set", ...item })),
+    ...safeRelationships.filter(item => !unchanged(existingRelationshipsById.get(item.ref.id), item.data)).map(item => ({ type: "set", ...item })),
+    ...existingPeople.docs.filter(snapshot => !currentPeopleIds.has(snapshot.id)).map(snapshot => ({ type: "delete", ref: snapshot.ref })),
+    ...existingRelationships.docs.filter(snapshot => !currentRelationshipIds.has(snapshot.id)).map(snapshot => ({ type: "delete", ref: snapshot.ref })),
+  ];
+  // Public-copy rules verify each write against its private source document.
+  // Keep batches small so they stay comfortably within Firestore's rules
+  // document-access limits as well as its 500-write limit.
+  for (let start = 0; start < operations.length; start += 10) {
+    const batch = writeBatch(db);
+    operations.slice(start, start + 10).forEach(operation => {
+      if (operation.type === "set") batch.set(operation.ref, operation.data);
+      else batch.delete(operation.ref);
+    });
+    await batch.commit();
+  }
+  return { people: safePeople.length, relationships: safeRelationships.length, changed: operations.length > 0 };
+}
+
 export async function savePerson(familyId, user, person, {allowDuplicate = false} = {}) {
   const existingPeople = allowDuplicate ? null : await getDocs(familyCollection(familyId, "people"));
   const duplicate = existingPeople?.docs.some(snapshot => {
     const data = snapshot.data();
-    return isDuplicatePerson({name:data.fullName, tamil:data.tamilName, birthYear:data.birthYear}, person);
+    return isDuplicatePerson({name:data.fullName, secondName:data.secondName, tamil:data.tamilName, birthYear:data.birthYear}, person);
   });
   if (duplicate) {
     const error = new Error("DUPLICATE_PERSON");
@@ -89,11 +242,13 @@ export async function savePerson(familyId, user, person, {allowDuplicate = false
   const personRef = doc(familyCollection(familyId, "people"));
   const data = {
     fullName: person.name.trim(),
+    secondName: person.secondName?.trim() || null,
     tamilName: person.tamil.trim() || null,
+    photoData: person.photoData || null,
     gender: (person.gender || "unknown").toLowerCase(),
     birthYear: person.birthYear ? Number(person.birthYear) : null,
     lifeStatus: (person.status || "unknown").toLowerCase(),
-    generation: Number(person.generation) || 1,
+    generation: 1,
     branch: person.branch.trim() || "Family",
     place: person.place.trim() || null,
     familyRole: person.role || "Family member",
@@ -103,11 +258,47 @@ export async function savePerson(familyId, user, person, {allowDuplicate = false
   };
   await setDoc(personRef, data);
   return {
-    id: personRef.id, name: data.fullName, tamil: data.tamilName || "", gender: person.gender,
-    birthYear: data.birthYear, status: person.status, generation: data.generation,
+    id: personRef.id, name: data.fullName, secondName: data.secondName || "", tamil: data.tamilName || "", photoData:data.photoData||"", gender: person.gender,
+    birthYear: data.birthYear, status: person.status, generation: 1,
     branch: data.branch, place: data.place || "", role: data.familyRole,
     parentIds: [], spouseIds: [], children: [],
   };
+}
+
+export async function updatePersonPhoto(familyId, personId, photoData) {
+  await updateDoc(doc(db,"families",familyId,"people",personId),{photoData:photoData||null,updatedAt:serverTimestamp()});
+  return photoData||"";
+}
+
+export async function updatePerson(familyId, personId, person) {
+  const fields={
+    fullName:person.name.trim(),
+    secondName:person.secondName?.trim()||null,
+    tamilName:person.tamil?.trim()||null,
+    gender:(person.gender||"unknown").toLowerCase(),
+    birthYear:person.birthYear?Number(person.birthYear):null,
+    lifeStatus:(person.status||"unknown").toLowerCase(),
+    branch:person.branch?.trim()||"Family",
+    place:person.place?.trim()||null,
+    updatedAt:serverTimestamp(),
+  };
+  await updateDoc(doc(db,"families",familyId,"people",personId),fields);
+  return fields;
+}
+
+export async function applyDerivedFieldsToExistingPeople(familyId, people) {
+  for (let start = 0; start < people.length; start += 450) {
+    const batch = writeBatch(db);
+    people.slice(start, start + 450).forEach(person => {
+      batch.update(doc(db,"families",familyId,"people",person.id), {
+        secondName: person.secondName || null,
+        generation: Math.max(1, Number(person.generation) || 1),
+        updatedAt: serverTimestamp(),
+      });
+    });
+    await batch.commit();
+  }
+  return people.length;
 }
 
 export async function saveRelationship(familyId, user, relationship) {
